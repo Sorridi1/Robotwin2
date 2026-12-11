@@ -1,0 +1,28 @@
+# RAFE (Ours): Stage-Normalized Geometry-Aligned TCN + Alternating Expert NLL (v3)
+rl:
+  method: rafe
+  ppo:
+    ent_coef: 0.0
+  noise:
+    backbone: tcn
+    output_mode: full
+    time_scale: 1000.0
+    base_sigma_schedule: linear
+    base_sigma_max: 0.025
+    base_sigma_min: 0.012
+    sigma_min: 0.006
+    sigma_max: 0.06
+    min_sampling_denoising_std: 0.006
+  rafe:
+    loss_mode: stage_norm
+    refresh_mode: alternating
+    alpha: 0.25
+    ema_decay: 0.90
+    ratio_sq_max: 9.0
+    renorm_clamped_ratio: true
+    initial_warmup_steps: 64
+    update_interval: 1
+    gradient_steps: 16
+    batch_size: 32
+    noise_lr: 3.0e-4
+    weight_decay: 1.0e-2

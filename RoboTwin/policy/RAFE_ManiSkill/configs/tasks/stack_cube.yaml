@@ -1,0 +1,29 @@
+env:
+  task_id: StackCube-v1
+  obs_mode: state
+  control_mode: pd_ee_delta_pos
+  reward_mode: normalized_dense
+  max_episode_steps: 200
+  eval_num_envs: 128
+
+data:
+  demo_source: motionplanning
+  replay_backend: physx_cpu
+  replay_count: 200
+  num_train_demos: 150
+  num_val_demos: 50
+
+model:
+  horizon: 16
+  n_obs_steps: 2
+  n_action_steps: 8
+
+bc:
+  num_steps: 8000
+  eval_interval: 2000
+  save_interval: 2000
+
+rl:
+  pretrained_checkpoint: /media/Elements1/ljj/RAFE_ManiSkill/outputs/bc/bc_StackCube-v1_ee_pos_n150_fp32_seed0/checkpoints/best.ckpt
+  rollout_steps: 25
+  reconfig_reset_interval: 5

@@ -1,0 +1,38 @@
+# Task preset; the RAFE algorithm and PPO budget are inherited unchanged.
+defaults:
+  - reinflow_rl_pointcloud_robotwin2_expert_interp
+  - _self_
+
+task_name: beat_block_hammer
+task_config: demo_messy_ur5
+setting: demo_messy_ur5
+
+rl:
+  pretrained_checkpoint_path: ${oc.env:RAFE_OUTPUT_ROOT,/media/Elements1/ljj/ManiFlow/outputs}/beat_block_hammer-maniflow_pointcloud_policy_robotwin2-baseline_1031_seed0/checkpoints/latest.ckpt
+  reward_mode: ant_style
+  reward:
+    progress_scale: 1.0
+    success_bonus: 1.5
+    # Hammer/block and finger/hammer contact are intended task interactions.
+    contact_cost_weight: 0.0
+    healthy: 0.0
+    time_cost: 0.0
+    use_task_progress_fallback: true
+  ppo:
+    downweight_actor_update_on_low_success: false
+  env:
+    task_reward:
+      reach_scale: 0.10
+      grasp_scale: 0.04
+      lift_height: 0.07
+      alignment_scale: 0.10
+      strike_scale: 0.04
+      min_grasp_contacts: 2
+  eval:
+    config_name: reinflow_rl_pointcloud_robotwin2_beat_block_hammer
+    alg_name: reinflow_rl_pointcloud_robotwin2_beat_block_hammer
+    policy_name: RAFE
+    # This bank's 100 expert-success seeds match the current fixed-light scene config.
+    scene_selection: expert
+    scene_seed_file: ${oc.env:RAFE_OUTPUT_ROOT,/media/Elements1/ljj/ManiFlow/outputs}/eval_scene_seeds_fixedlight_1030.json
+    baseline_checkpoint: ${rl.pretrained_checkpoint_path}

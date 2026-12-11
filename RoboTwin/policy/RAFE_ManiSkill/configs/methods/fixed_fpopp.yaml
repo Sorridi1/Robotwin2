@@ -1,0 +1,24 @@
+# Fixed-FPO++ control: fixed linear exploration noise envelope + FPO++ per-sample CFM update
+rl:
+  method: fixed_fpopp
+  actor_lr: 5.0e-6
+  ppo:
+    update_epochs: 2
+    minibatch_size: 160
+    ent_coef: 0.0
+  noise:
+    base_sigma_schedule: linear
+    base_sigma_max: 0.025
+    base_sigma_min: 0.012
+    sigma_min: 0.006
+    sigma_max: 0.06
+    min_sampling_denoising_std: 0.006
+  fpopp:
+    huber_delta: 0.5
+    mc_samples: 8
+    mc_batch_size: 4
+    clip_coef: 0.01
+    old_loss_cap: 4.0
+    logratio_cap: 5.0
+    average_chunk: false
+    rollout_zero_latent: false

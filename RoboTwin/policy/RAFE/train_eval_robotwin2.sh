@@ -22,26 +22,27 @@ addition_info=${5}
 seed=${6}
 gpu_id=${7}
 ckpt_setting=${task_config}
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export RAFE_OUTPUT_ROOT="${RAFE_OUTPUT_ROOT:-/media/Elements1/ljj/ManiFlow/outputs}"
 eval_seed=${EVAL_SEED:-0}
 eval_ckpt_tag=${EVAL_CKPT_TAG:-latest}
-scene_eval_args=(
-    --eval_scene_selection "${EVAL_SCENE_SELECTION:-rl}"
-    --eval_num_episodes "${EVAL_NUM_EPISODES:-100}"
-    --eval_max_seed_tries "${EVAL_MAX_SEED_TRIES:-10000}"
-    --eval_scene_cache_mode "${EVAL_SCENE_CACHE_MODE:-readwrite}"
-    --eval_scene_seed_file "${EVAL_SCENE_SEED_FILE:-/media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds.json}"
-)
-if [ -n "${EVAL_SCENE_VALIDATION_CONFIG:-}" ]; then
-    scene_eval_args+=(--eval_scene_validation_config "${EVAL_SCENE_VALIDATION_CONFIG}")
-fi
-if [ -n "${EVAL_SCENE_MANIFEST:-}" ]; then
-    scene_eval_args+=(--eval_scene_manifest "${EVAL_SCENE_MANIFEST}")
-fi
-if [ -n "${EVAL_BASELINE_CHECKPOINT:-}" ]; then
-    scene_eval_args+=(--eval_baseline_checkpoint "${EVAL_BASELINE_CHECKPOINT}")
-fi
+# Leave defaults to deploy_policy.yml; forward only explicit environment overrides.
+scene_eval_args=()
+for eval_override_entry in EVAL_SCENE_SELECTION:eval_scene_selection \
+               EVAL_SCENE_SEED_FILE:eval_scene_seed_file \
+               EVAL_NUM_EPISODES:eval_num_episodes \
+               EVAL_MAX_SEED_TRIES:eval_max_seed_tries \
+               EVAL_SCENE_CACHE_MODE:eval_scene_cache_mode \
+               EVAL_SCENE_VALIDATION_CONFIG:eval_scene_validation_config \
+               EVAL_SCENE_MANIFEST:eval_scene_manifest \
+               EVAL_BASELINE_CHECKPOINT:eval_baseline_checkpoint; do
+    env_key=${eval_override_entry%%:*}
+    cli_key=${eval_override_entry#*:}
+    if [ -n "${!env_key}" ]; then
+        scene_eval_args+=("--${cli_key}" "${!env_key}")
+    fi
+done
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
 if [ "$train" = true ]; then

@@ -6,7 +6,6 @@ set -eo pipefail
 # Runtime switches:
 #   TRAIN=false EVAL=true bash scripts/train_rl_policy.sh ...
 
-DEBUG=${DEBUG:-False}
 train=${TRAIN:-true}
 eval=${EVAL:-false}
 
@@ -52,7 +51,8 @@ config_name=${alg_name}
 exp_name=${task_name}-${alg_name}-${addition_info}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RAFE_POLICY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-run_dir="${RAFE_RUN_DIR:-${RAFE_OUTPUT_ROOT:-${RAFE_POLICY_DIR}/outputs}/${exp_name}_seed${seed}}"
+export RAFE_OUTPUT_ROOT="${RAFE_OUTPUT_ROOT:-/media/Elements1/ljj/ManiFlow/outputs}"
+run_dir="${RAFE_RUN_DIR:-${RAFE_OUTPUT_ROOT}/${exp_name}_seed${seed}}"
 export RAFE_RUN_DIR="${run_dir}"
 policy_name=RAFE
 eval_policy_name=${RL_EVAL_POLICY_NAME:-RAFE}
@@ -60,35 +60,38 @@ eval_task_config=${EVAL_TASK_CONFIG:-${task_config}}
 eval_ckpt_setting=${EVAL_CKPT_SETTING:-${task_config}}
 eval_seed=${EVAL_SEED:-0}
 eval_ckpt_tag=${EVAL_CKPT_TAG:-best}
-eval_scene_selection=${EVAL_SCENE_SELECTION:-rl}
-eval_num_episodes=${EVAL_NUM_EPISODES:-100}
-eval_max_seed_tries=${EVAL_MAX_SEED_TRIES:-10000}
-scene_eval_args=(
-    --eval_scene_selection "${eval_scene_selection}"
-    --eval_num_episodes "${eval_num_episodes}"
-    --eval_max_seed_tries "${eval_max_seed_tries}"
-    --eval_scene_cache_mode "${EVAL_SCENE_CACHE_MODE:-readwrite}"
-    --eval_scene_seed_file "${EVAL_SCENE_SEED_FILE:-/media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds.json}"
-)
-scene_eval_overrides=(
-    "rl.eval.scene_selection=${eval_scene_selection}"
-    "rl.eval.num_episodes=${eval_num_episodes}"
-    "rl.eval.max_seed_tries=${eval_max_seed_tries}"
-    "rl.eval.scene_cache_mode=${EVAL_SCENE_CACHE_MODE:-readwrite}"
-    "rl.eval.scene_seed_file=${EVAL_SCENE_SEED_FILE:-/media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds.json}"
-)
-if [ -n "${EVAL_SCENE_VALIDATION_CONFIG:-}" ]; then
-    scene_eval_args+=(--eval_scene_validation_config "${EVAL_SCENE_VALIDATION_CONFIG}")
-    scene_eval_overrides+=("rl.eval.scene_validation_config=${EVAL_SCENE_VALIDATION_CONFIG}")
-fi
-if [ -n "${EVAL_SCENE_MANIFEST:-}" ]; then
-    scene_eval_args+=(--eval_scene_manifest "${EVAL_SCENE_MANIFEST}")
-    scene_eval_overrides+=("rl.eval.scene_manifest=${EVAL_SCENE_MANIFEST}")
-fi
-if [ -n "${EVAL_BASELINE_CHECKPOINT:-}" ]; then
-    scene_eval_args+=(--eval_baseline_checkpoint "${EVAL_BASELINE_CHECKPOINT}")
-    scene_eval_overrides+=("rl.eval.baseline_checkpoint=\"${EVAL_BASELINE_CHECKPOINT}\"")
-fi
+# YAML owns evaluation settings unless the caller explicitly overrides them.
+# Periodic evaluation reads rl.eval; standalone evaluation reads deploy_policy.yml.
+scene_eval_args=()
+scene_eval_overrides=()
+add_scene_eval_override() {
+    local env_key=$1 config_key=$2 cli_key=$3
+    local value=${!env_key}
+    if [ -n "${value}" ]; then
+        scene_eval_args+=("--${cli_key}" "${value}")
+        if [ "${config_key}" = baseline_checkpoint ]; then
+            scene_eval_overrides+=("rl.eval.${config_key}=\"${value}\"")
+        else
+            scene_eval_overrides+=("rl.eval.${config_key}=${value}")
+        fi
+    fi
+}
+add_scene_eval_override EVAL_SCENE_SELECTION scene_selection eval_scene_selection
+add_scene_eval_override EVAL_SCENE_SEED_FILE scene_seed_file eval_scene_seed_file
+add_scene_eval_override EVAL_NUM_EPISODES num_episodes eval_num_episodes
+add_scene_eval_override EVAL_MAX_SEED_TRIES max_seed_tries eval_max_seed_tries
+add_scene_eval_override EVAL_SCENE_CACHE_MODE scene_cache_mode eval_scene_cache_mode
+add_scene_eval_override EVAL_SCENE_VALIDATION_CONFIG scene_validation_config eval_scene_validation_config
+add_scene_eval_override EVAL_SCENE_MANIFEST scene_manifest eval_scene_manifest
+add_scene_eval_override EVAL_BASELINE_CHECKPOINT baseline_checkpoint eval_baseline_checkpoint
+for eval_override_entry in RL_EVAL_POLICY_NAME:policy_name EVAL_TASK_CONFIG:task_config \
+               EVAL_CKPT_SETTING:ckpt_setting EVAL_SEED:seed; do
+    env_key=${eval_override_entry%%:*}
+    config_key=${eval_override_entry#*:}
+    if [ -n "${!env_key}" ]; then
+        scene_eval_overrides+=("rl.eval.${config_key}=${!env_key}")
+    fi
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFLOW_POLICY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -105,11 +108,14 @@ if ! command -v ${PYTHON_BIN} >/dev/null 2>&1; then
     PYTHON_BIN=python3
 fi
 
-if [ $DEBUG = True ]; then
-    wandb_mode=offline
+runtime_overrides=()
+if [ -n "${DEBUG:-}" ]; then
+    runtime_overrides+=("training.debug=${DEBUG}")
+fi
+if [[ "${DEBUG:-}" = True || "${DEBUG:-}" = true ]]; then
+    runtime_overrides+=("logging.mode=offline")
     echo -e "\033[33m=== RL DEBUG MODE ===\033[0m"
 else
-    wandb_mode=online
     echo -e "\033[33m=== RL TRAINING MODE ===\033[0m"
 fi
 
@@ -139,22 +145,16 @@ if [ "${train}" = true ]; then
         task_name=${task_name} \
         task_config=${task_config} \
         "hydra.run.dir='${run_dir}'" \
-        training.debug=$DEBUG \
         training.seed=${seed} \
         training.device="cuda:0" \
         exp_name=${exp_name} \
-        logging.mode=${wandb_mode} \
-        logging.name=${exp_name} \
         expert_data_num=${expert_data_num} \
         setting=${setting} \
         "rl.pretrained_checkpoint_path='${pretrained_ckpt}'" \
         rl.eval.config_name=${config_name} \
         rl.eval.alg_name=${alg_name} \
-        rl.eval.policy_name=${eval_policy_name} \
-        rl.eval.task_config=${eval_task_config} \
-        rl.eval.ckpt_setting=${eval_ckpt_setting} \
-        rl.eval.seed=${eval_seed} \
         rl.eval.addition_info=${addition_info} \
+        "${runtime_overrides[@]}" \
         "${scene_eval_overrides[@]}" \
         "${extra_overrides[@]}"
 else

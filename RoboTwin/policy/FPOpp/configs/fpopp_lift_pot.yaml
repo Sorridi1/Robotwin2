@@ -1,0 +1,39 @@
+# Overrides for fpopp_robotwin2.yaml.
+checkpoint: /media/Elements1/ljj/ManiFlow/outputs/lift_pot-maniflow_pointcloud_policy_robotwin2-baseline_1116_seed0/checkpoints/latest.ckpt
+state_key: ema_model
+task_name: lift_pot
+task_config: demo_messy_ur5
+max_iterations: 100
+total_action_steps: 400000
+
+actor:
+  intermediate_clip: 3.0
+
+rollout:
+  training_scene_count: 500
+  training_scene_bank: ${validation.seed_file}
+
+env:
+  _target_: fpopp.robotwin_lift_pot_env.LiftPotRLEnv
+  scene_validation:
+    mode: expert
+  task_reward:
+    reach_scale: 0.10
+    grasp_distance: 0.03
+    grasp_scale: 0.02
+    target_height: 0.83
+    min_lift_height: 0.02
+    alignment_angle_deg: 45.0
+    max_relative_motion: 0.025
+    pregrasp_opening: 0.45
+    closed_opening: 0.25
+    ready_steps: 2
+    close_sync_steps: 3
+    contact_steps: 2
+    contact_radius: 0.045
+
+validation:
+  interval: 20
+  seed: 0
+  scene_selection: expert
+  seed_file: /media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds.json

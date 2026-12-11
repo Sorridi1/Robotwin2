@@ -169,7 +169,10 @@ def main(usr_args):
 
     seed = usr_args["seed"]
 
-    st_seed = 100000 * (1 + seed)
+    explicit_start_seed = usr_args.get("eval_start_seed")
+    st_seed = int(explicit_start_seed) if explicit_start_seed is not None else 100000 * (1 + seed)
+    if st_seed < 0:
+        raise ValueError("eval_start_seed must be nonnegative")
     suc_nums = []
     test_num = int(usr_args.get("eval_num_episodes", 100))
     max_seed_tries = int(usr_args.get("eval_max_seed_tries", 10000))
@@ -216,7 +219,9 @@ def main(usr_args):
         )
         print(f"RL scene validation rules: {validation_source}", flush=True)
     if hasattr(model, "run_dir"):
-        save_dir = Path(model.run_dir)
+        output_override = usr_args.get("eval_output_dir")
+        save_dir = (Path(output_override).expanduser().resolve()
+                    if output_override not in (None, "", "null", "None") else Path(model.run_dir))
         epoch = model.epoch
         # add eval_results and epoch to save_dir
         save_dir = save_dir / "eval_results" / f"epoch_{epoch}"

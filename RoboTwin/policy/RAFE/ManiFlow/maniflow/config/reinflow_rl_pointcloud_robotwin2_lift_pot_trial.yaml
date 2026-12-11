@@ -1,0 +1,17 @@
+defaults:
+  - reinflow_rl_pointcloud_robotwin2_lift_pot
+  - _self_
+
+rl:
+  resume: false
+  rollout:
+    training_scene_count: 500
+  ppo:
+    num_iterations: 20
+  eval:
+    config_name: reinflow_rl_pointcloud_robotwin2_lift_pot_trial
+    alg_name: reinflow_rl_pointcloud_robotwin2_lift_pot_trial
+    interval: 20
+    num_episodes: 100
+    quick_interval: 5
+    quick_num_episodes: 10

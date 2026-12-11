@@ -13,6 +13,12 @@ class DictOfTensorMixin(nn.Module):
         return next(iter(self.parameters())).device
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        # Resume checkpoints are read on CPU. Rebuilding a fitted normalizer
+        # must preserve the destination module's device/dtype, like ordinary
+        # Module.load_state_dict; otherwise normalization moves CUDA data back
+        # to CPU after the policy has already been placed on its training device.
+        reference = next(self.params_dict.parameters(), None)
+
         def dfs_add(dest, keys, value: torch.Tensor):
             if len(keys) == 1:
                 dest[keys[0]] = value
@@ -30,6 +36,8 @@ class DictOfTensorMixin(nn.Module):
                     param_keys = key[len(prefix):].split('.')[1:]
                     # if len(param_keys) == 0:
                     #     import pdb; pdb.set_trace()
+                    if reference is not None:
+                        value = value.to(device=reference.device, dtype=reference.dtype)
                     dfs_add(out_dict, param_keys, value.clone())
             return out_dict
 

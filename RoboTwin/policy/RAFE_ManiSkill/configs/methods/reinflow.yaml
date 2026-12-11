@@ -1,0 +1,14 @@
+# ReinFlow baseline: joint PPO optimization of actor + exploration noise head
+rl:
+  method: reinflow
+  ppo:
+    ent_coef: 0.0001
+  noise:
+    backbone: tcn
+    base_sigma_schedule: linear
+    base_sigma_max: 0.025
+    base_sigma_min: 0.012
+    sigma_min: 0.006
+    sigma_max: 0.06
+    min_sampling_denoising_std: 0.006
+    time_scale: 1000.0

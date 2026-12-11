@@ -37,16 +37,19 @@ sys.path.append(os.path.join(MANIFLOW_ROOT, "ManiFlow", "maniflow"))
 sys.path.append(ROBOTWIN_ROOT)
 
 from maniflow.common.ppo_buffer_pointcloud import PPOBufferPointcloud
+from maniflow.common.checkpoint_io import atomic_torch_save
+from maniflow.common.eval_checkpoint import align_rl_actor_inference
 from maniflow.common.ppo_optimizer import build_actor_optimizer, load_actor_optimizer_state
 from maniflow.common.expert_data import ExpertDataIterator, capture_rng_state, restore_rng_state
 from maniflow.common.robotwin_env_pool import SerialEnvPool, SubprocessEnvPool
+from maniflow.common.task_progress_metrics import summarize_task_progress
 from maniflow.common.rl_progress import RLIterationProgress
 from maniflow.common.pytorch_util import dict_apply
 from maniflow.model.rl.pointcloud_critic import PointcloudCritic
 from maniflow.model.rl.ppo_maniflow_pointcloud import PPOManiFlowPointcloud
 from maniflow.policy.maniflow_pointcloud_policy import ManiFlowTransformerPointcloudPolicy
 from script.eval_scene_selection import check_selection_mode, evaluation_result_dir
-from script.eval_seed_bank import DEFAULT_SHARED_SEED_FILE
+from script.eval_seed_bank import DEFAULT_SHARED_SEED_FILE, SharedTrainingSeedBank
 from script.eval_baseline import DEFAULT_BASELINE_CHECKPOINT
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
@@ -123,6 +126,10 @@ class TrainReinFlowRLRoboTwinWorkspace:
         self.global_step = 0
         self.epoch = 0
         self.current_obs = None
+        self.training_scene_pool = self._load_training_scene_pool()
+        self.training_seed_cursors = (
+            [0] * int(cfg.rl.rollout.n_envs) if self.training_scene_pool is not None else None
+        )
         self.consecutive_zero_success_iters = 0
         self.best_eval_score = float("-inf")
         self.best_eval_itr = -1
@@ -262,12 +269,14 @@ class TrainReinFlowRLRoboTwinWorkspace:
             raise ValueError("Unsupported enabled noise_guidance.mode; expected expert_interpolation")
         actor = self.cfg.rl.actor
         required = {"noise_conditioning_mode": "default", "noise_output_mode": "full",
-                    "noise_head_type": "residual_schedule", "noise_backbone": "tcn",
+                    "noise_head_type": "residual_schedule",
                     "base_sigma_schedule": "linear", "freeze_obs_encoder": True,
                     "noise_parameterization": "log_residual"}
         for key, value in required.items():
             if actor.get(key) != value:
                 raise ValueError(f"RAFE expert interpolation requires rl.actor.{key}={value!r}")
+        if actor.get("noise_backbone") not in ("mlp", "tcn"):
+            raise ValueError("RAFE expert interpolation requires rl.actor.noise_backbone='mlp' or 'tcn'")
         for key in ("batch_size", "update_interval", "gradient_steps"):
             if int(guidance[key]) < 1:
                 raise ValueError(f"noise_guidance.{key} must be positive")
@@ -356,13 +365,41 @@ class TrainReinFlowRLRoboTwinWorkspace:
             "agent_pos": np.stack([item["agent_pos"] for item in obs_list], axis=0).astype(np.float32),
         }
 
+    def _load_training_scene_pool(self):
+        rollout = self.cfg.rl.rollout
+        count = rollout.get("training_scene_count")
+        if count is None:
+            return None
+        count, worker_count = int(count), int(rollout.n_envs)
+        if worker_count < 1 or count < worker_count:
+            raise ValueError("Training scene count must cover all rollout workers")
+        bank = SharedTrainingSeedBank(rollout.training_scene_bank, self.cfg.task_name, self.cfg.task_config)
+        pool = bank.load_pool()
+        if pool is None or len(pool["seeds"]) < count:
+            raise ValueError(f"Need {count} expert training seeds in {bank.path}#training_cohorts/{bank.key}. "
+                             "Run scripts/prevalidate_rl_seeds.py in expert training-pool mode first.")
+        return {
+            "seeds": pool["seeds"][:count],
+            "scene_fingerprint": pool["scene_fingerprint"],
+            "worker_count": worker_count,
+            "seed": int(self.cfg.training.seed),
+        }
+
     def _make_envs(self, start_seeds=None):
         n_envs = int(self.cfg.rl.rollout.n_envs)
         if n_envs < 1:
             raise ValueError(f"rl.rollout.n_envs must be >= 1, got {n_envs}")
         base_seed = int(self.cfg.training.seed)
-        base_start_seed = 100000 * (1 + base_seed)
+        configured_start_seed = self.cfg.rl.rollout.get("start_seed")
+        base_start_seed = (int(configured_start_seed) if configured_start_seed is not None
+                           else 100000 * (1 + base_seed))
+        if base_start_seed < 0:
+            raise ValueError("rl.rollout.start_seed must be nonnegative")
         env_seed_stride = int(self.cfg.rl.rollout.get("env_seed_stride", 1000))
+        pool = getattr(self, "training_scene_pool", None)
+        if pool is not None:
+            ordered_seeds = np.random.default_rng(base_seed).permutation(pool["seeds"]).tolist()
+            start_seeds = self.training_seed_cursors if start_seeds is None else start_seeds
         env_configs = []
         for env_idx in range(n_envs):
             env_config = OmegaConf.to_container(self.cfg.rl.env, resolve=True)
@@ -371,6 +408,15 @@ class TrainReinFlowRLRoboTwinWorkspace:
                 start_seed=(int(start_seeds[env_idx]) if start_seeds is not None
                             else base_start_seed + env_idx * env_seed_stride),
             )
+            if pool is not None:
+                env_config.update(
+                    training_scene_seeds=ordered_seeds[env_idx::n_envs],
+                    training_scene_fingerprint=pool["scene_fingerprint"],
+                    expert_seed_cache_mode="off",
+                )
+                env_config["scene_validation"]["mode"] = "expert"
+                # Match the nested config used by Hydra during expert prevalidation.
+                env_config["scene_validation"] = OmegaConf.create(env_config["scene_validation"])
             env_configs.append(env_config)
         backend = str(self.cfg.rl.rollout.get("backend", "serial"))
         if backend == "serial":
@@ -389,12 +435,13 @@ class TrainReinFlowRLRoboTwinWorkspace:
             )
         else:
             raise ValueError(f"Unsupported rollout backend: {backend}")
-        cprint(
-            f"[RL] Created {n_envs} RoboTwin envs ({backend}) with start_seed="
-            f"{start_seeds if start_seeds is not None else base_start_seed}, "
-            f"env_seed_stride={env_seed_stride}",
-            "cyan",
-        )
+        if pool is not None:
+            cprint(f"[RL] Created {n_envs} {backend} workers cycling {len(pool['seeds'])} "
+                   f"expert scenes from cursors {start_seeds}", "cyan")
+        else:
+            cprint(f"[RL] Created {n_envs} RoboTwin envs ({backend}) with start_seed="
+                   f"{start_seeds if start_seeds is not None else base_start_seed}, "
+                   f"env_seed_stride={env_seed_stride}", "cyan")
         return envs
 
     def _make_buffer(self):
@@ -602,6 +649,10 @@ class TrainReinFlowRLRoboTwinWorkspace:
             mode = validation.get("validation_mode")
             if mode is not None:
                 summary[f"scene_validation/mode_{mode}"] = 1.0
+            if mode == "expert_pool" and validation.get("accepted_seed") is not None:
+                visits = summary.setdefault("scene_pool/reset_counts", {})
+                scene_seed = str(validation["accepted_seed"])
+                visits[scene_seed] = visits.get(scene_seed, 0) + 1
         if len(sampling_noise_stats) > 0:
             for key in sampling_noise_stats[0]:
                 values = np.asarray([item[key] for item in sampling_noise_stats], dtype=np.float32)
@@ -615,6 +666,7 @@ class TrainReinFlowRLRoboTwinWorkspace:
             summary[f"reward_{key}_sum"] = float(
                 np.sum([info.get(f"reward_{key}", 0.0) for info in rollout_infos])
             )
+        summary.update(summarize_task_progress(rollout_infos))
         return summary
 
     def ppo_update(
@@ -641,6 +693,9 @@ class TrainReinFlowRLRoboTwinWorkspace:
         target_kl = self.cfg.rl.ppo.target_kl
         actor_update_enabled = bool(update_actor) and self.itr >= int(self.cfg.rl.ppo.critic_warmup_iterations)
         actor_loss_scale = max(0.0, min(1.0, float(actor_loss_scale)))
+        smoothness_coeff = float(self.cfg.rl.get("action_smoothness", {}).get("coeff", 0.0))
+        if not np.isfinite(smoothness_coeff) or smoothness_coeff < 0.0:
+            raise ValueError("rl.action_smoothness.coeff must be finite and nonnegative")
         actor_grad_params = list(self.ppo_actor.actor_parameters()) if actor_update_enabled else []
         minibatch_starts = list(range(0, total_steps, batch_size))
         if progress is not None:
@@ -688,6 +743,7 @@ class TrainReinFlowRLRoboTwinWorkspace:
                                 use_bc_loss=bool(self.cfg.rl.bc_anchor.enabled),
                                 normalize_advantages=False,
                                 learn_exploration_noise=not self.expert_noise_enabled,
+                                use_action_smoothness=smoothness_coeff > 0.0,
                             )
                             actor_rl_loss = (
                                 loss_dict["pg_loss"]
@@ -699,6 +755,8 @@ class TrainReinFlowRLRoboTwinWorkspace:
                                 + self.cfg.rl.ppo.vf_coef * loss_dict["value_loss"]
                                 + bc_loss
                             )
+                            if smoothness_coeff > 0.0:
+                                loss = loss + smoothness_coeff * loss_dict["action_smoothness_loss"]
                         else:
                             newvalues = self.critic(mb_obs).view(-1)
                             if self.ppo_actor.clip_vloss_coef is None:
@@ -853,12 +911,24 @@ class TrainReinFlowRLRoboTwinWorkspace:
                 expert_data=self.expert_data.state_dict(),
                 rng_state=capture_rng_state(),
             )
-        torch.save(payload, path.open("wb"), pickle_module=dill)
+        if getattr(self, "training_scene_pool", None) is not None:
+            payload["training_scene_pool"] = self.training_scene_pool
+            payload["training_seed_cursors"] = self.training_seed_cursors
+        atomic_torch_save(payload, path)
         return str(path)
 
     def load_resume_checkpoint(self, path):
         payload = torch.load(open(path, "rb"), pickle_module=dill, map_location="cpu")
         saved_cfg = payload.get("cfg") or {}
+        pool = getattr(self, "training_scene_pool", None)
+        if payload.get("training_scene_pool") != pool:
+            raise ValueError("Training scene pool, worker count or training seed changed on resume")
+        if pool is not None:
+            cursors = payload.get("training_seed_cursors")
+            if (not isinstance(cursors, list) or len(cursors) != pool["worker_count"]
+                    or any(type(cursor) is not int or cursor < 0 for cursor in cursors)):
+                raise ValueError("Missing or invalid training scene cursors in resume checkpoint")
+            self.training_seed_cursors = cursors
         saved_actor_cfg = (saved_cfg.get("rl") or {}).get("actor") or {}
         saved_noise_state = (payload.get("ppo_actor") or {}).get("_extra_state")
         if (payload.get("rafe_resume_version") != 2
@@ -942,6 +1012,7 @@ class TrainReinFlowRLRoboTwinWorkspace:
         export_cfg = copy.deepcopy(self.cfg)
         OmegaConf.set_struct(export_cfg, False)
         export_cfg.training.use_ema = True
+        align_rl_actor_inference(export_cfg, self.ppo_actor)
         OmegaConf.set_struct(export_cfg, True)
 
         actor_state = _copy_state_to_cpu(self.model.state_dict())
@@ -949,7 +1020,8 @@ class TrainReinFlowRLRoboTwinWorkspace:
             "cfg": export_cfg,
             "state_dicts": {
                 "model": actor_state,
-                "ema_model": copy.deepcopy(actor_state),
+                # Both names refer to the same exported actor, not a separate EMA.
+                "ema_model": actor_state,
             },
             "pickles": {
                 "global_step": dill.dumps(self.global_step),
@@ -957,7 +1029,7 @@ class TrainReinFlowRLRoboTwinWorkspace:
                 "_output_dir": dill.dumps(self.output_dir),
             },
         }
-        torch.save(payload, path.open("wb"), pickle_module=dill)
+        atomic_torch_save(payload, path)
         return str(path)
 
     def _eval_cfg_value(self, key, default=None):
@@ -965,6 +1037,18 @@ class TrainReinFlowRLRoboTwinWorkspace:
         if eval_cfg is None:
             return default
         return eval_cfg.get(key, default)
+
+    def _evaluation_due(self, iteration):
+        if iteration <= 0 or not self._eval_cfg_value("enabled", False):
+            return False, False
+        interval = int(self._eval_cfg_value("interval", 0))
+        quick_interval = int(self._eval_cfg_value("quick_interval", 0))
+        is_final = iteration == int(self.cfg.rl.ppo.num_iterations)
+        full = interval > 0 and (
+            iteration % interval == 0 or (is_final and self._eval_cfg_value("run_final", True))
+        )
+        quick = quick_interval > 0 and iteration % quick_interval == 0
+        return full, quick
 
     def _close_envs_for_eval(self, envs):
         next_start_seeds = envs.get_next_seeds()
@@ -991,10 +1075,15 @@ class TrainReinFlowRLRoboTwinWorkspace:
             return exp_name[len(prefix):]
         return exp_name
 
-    def run_eval_and_update_best(self, eval_iteration: int) -> Dict[str, float]:
+    def run_eval_and_update_best(self, eval_iteration: int, *, full_eval=True, quick_eval=False) -> Dict[str, float]:
         if not bool(self._eval_cfg_value("enabled", False)):
             return {}
 
+        full_episodes = int(self._eval_cfg_value("num_episodes", 100))
+        quick_episodes = int(self._eval_cfg_value("quick_num_episodes", 10))
+        if quick_eval and not 0 < quick_episodes <= full_episodes:
+            raise ValueError("Expected 0 < rl.eval.quick_num_episodes <= rl.eval.num_episodes")
+        num_episodes = full_episodes if full_eval else quick_episodes
         config_name = str(self._eval_cfg_value("config_name", "reinflow_rl_pointcloud_robotwin2"))
         alg_name = str(self._eval_cfg_value("alg_name", config_name))
         policy_name = str(self._eval_cfg_value("policy_name", "RAFE"))
@@ -1078,7 +1167,7 @@ class TrainReinFlowRLRoboTwinWorkspace:
             "--eval_scene_selection",
             scene_selection,
             "--eval_num_episodes",
-            str(self._eval_cfg_value("num_episodes", 100)),
+            str(num_episodes),
             "--eval_max_seed_tries",
             str(self._eval_cfg_value("max_seed_tries", 10000)),
             "--eval_scene_cache_mode",
@@ -1098,12 +1187,35 @@ class TrainReinFlowRLRoboTwinWorkspace:
             run_eval_subprocess(
                 actor_cmd,
                 eval_log_path,
-                f"actor eval without noise_head, ckpt_tag={candidate_tag}, scenes={scene_selection}",
+                f"actor eval without noise_head, ckpt_tag={candidate_tag}, "
+                f"scenes={scene_selection}, episodes={num_episodes}",
             )
             if not result_path.is_file():
                 raise FileNotFoundError(f"Periodic actor eval did not write expected result file: {result_path}")
 
             score = self._parse_eval_score(result_path)
+            result = {}
+            if quick_eval:
+                quick_score = score
+                if full_eval:
+                    # The shared seed bank and manifest replay preserve the episode prefix.
+                    report_path = result_dir / "_scene_selection.json"
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                    episodes = report["episodes"]
+                    outcomes = [episode["success"] for episode in episodes[:quick_episodes]]
+                    if (report["status"] != "complete" or len(episodes) != num_episodes
+                            or report["completed_episodes"] != num_episodes
+                            or any(type(success) is not bool for success in outcomes)):
+                        raise ValueError(f"Incomplete evaluation report: {report_path}")
+                    quick_score = sum(outcomes) / quick_episodes
+                result.update({
+                    "eval/quick_success_rate": quick_score,
+                    "eval/quick_num_episodes": float(quick_episodes),
+                })
+                cprint(f"[RL Eval] {quick_episodes}-scene score={quick_score:.4f}", "cyan")
+            if not full_eval:
+                return result
+
             is_best = score > self.best_eval_score
             if is_best:
                 self.best_eval_score = score
@@ -1120,35 +1232,64 @@ class TrainReinFlowRLRoboTwinWorkspace:
                     f"at iteration {self.best_eval_itr}",
                     "yellow",
                 )
+            result.update({
+                "eval/actor_success_rate": score,
+                "eval/exported_actor_success_rate": score,
+                "eval/success_rate": score,
+                "eval/is_best": float(is_best),
+                "eval/best_success_rate": float(self.best_eval_score),
+                "eval/best_iteration": float(self.best_eval_itr),
+            })
+            return result
         finally:
             best_path = pathlib.Path(self.output_dir) / "checkpoints" / f"{best_tag}.ckpt"
             if candidate_path.is_file() and candidate_path.resolve() != best_path.resolve():
                 candidate_path.unlink()
                 cprint(f"[RL Eval] removed evaluated actor candidate {candidate_path}", "yellow")
 
-        result = {
-            "eval/actor_success_rate": score,
-            "eval/exported_actor_success_rate": score,
-            "eval/success_rate": score,
-            "eval/is_best": float(is_best),
-            "eval/best_success_rate": float(self.best_eval_score),
-            "eval/best_iteration": float(self.best_eval_itr),
-        }
-        return {
-            k: v for k, v in result.items()
-        }
+    def _recover_pending_evaluation(self):
+        """Finish an evaluation interrupted after its training checkpoint saved."""
+        full_eval, quick_eval = self._evaluation_due(self.itr)
+        if not (full_eval or quick_eval):
+            return
+        metrics_path = pathlib.Path(self.output_dir) / "metrics.jsonl"
+        if metrics_path.is_file():
+            with metrics_path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (row.get("itr") == self.itr - 1
+                            and (not full_eval or "eval/exported_actor_success_rate" in row)
+                            and (not quick_eval or "eval/quick_success_rate" in row)):
+                        return
+        cprint(f"[RL Eval] recovering unfinished evaluation at iteration {self.itr}", "yellow")
+        eval_log = self.run_eval_and_update_best(self.itr, full_eval=full_eval, quick_eval=quick_eval)
+        if full_eval:
+            self.save_resume_checkpoint("latest_rl", itr=self.itr)
+        with metrics_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "phase": "recovered_evaluation", "itr": self.itr - 1,
+                "epoch": self.itr - 1, "global_step": self.global_step, **eval_log,
+            }) + "\n")
 
     def run(self):
         cfg = copy.deepcopy(self.cfg)
 
+        resumed = False
         if cfg.rl.resume_path:
             self.load_resume_checkpoint(cfg.rl.resume_path)
+            resumed = True
         elif bool(cfg.rl.resume):
             latest = pathlib.Path(self.output_dir) / "checkpoints" / "latest_rl.ckpt"
             if latest.is_file():
                 self.load_resume_checkpoint(latest)
+                resumed = True
 
         pathlib.Path(self.output_dir).mkdir(parents=True, exist_ok=True)
+        if resumed:
+            self._recover_pending_evaluation()
         if self.expert_noise_enabled and not self.noise_warmup_complete:
             warmup_steps = int(self.noise_guidance.get("initial_warmup_steps", 0))
             if warmup_steps:
@@ -1207,6 +1348,8 @@ class TrainReinFlowRLRoboTwinWorkspace:
                 step_log["time/ppo_update_sec"] = time.perf_counter() - update_started
                 if self.expert_noise_enabled and (self.itr + 1) % int(self.noise_guidance.update_interval) == 0:
                     step_log.update(self.noise_nll_update())
+                if self.training_scene_pool is not None:
+                    self.training_seed_cursors = envs.get_next_seeds()
                 step_log["time/itr_sec"] = time.time() - t0
 
                 cprint(
@@ -1220,30 +1363,26 @@ class TrainReinFlowRLRoboTwinWorkspace:
                     "cyan",
                 )
 
+                eval_iteration = self.itr + 1
+                full_eval, quick_eval = self._evaluation_due(eval_iteration)
                 if (
                     self.itr % int(cfg.rl.checkpoint_every) == 0
                     or self.itr == num_iterations - 1
+                    or full_eval or quick_eval
                 ):
-                    self.save_resume_checkpoint("latest_rl", itr=self.itr + 1)
+                    self.save_resume_checkpoint("latest_rl", itr=eval_iteration)
                     if bool(cfg.rl.get("export_actor_checkpoint", True)):
-                        self.export_actor_checkpoint("latest", itr=self.itr + 1)
+                        self.export_actor_checkpoint("latest", itr=eval_iteration)
 
-                eval_interval = int(self._eval_cfg_value("interval", 0))
-                eval_enabled = bool(self._eval_cfg_value("enabled", False)) and eval_interval > 0
-                eval_iteration = self.itr + 1
-                should_eval = eval_enabled and (
-                    eval_iteration % eval_interval == 0
-                    or (
-                        bool(self._eval_cfg_value("run_final", True))
-                        and self.itr == num_iterations - 1
-                    )
-                )
-                if should_eval:
+                if full_eval or quick_eval:
                     next_start_seeds = self._close_envs_for_eval(envs)
                     envs = None
-                    eval_log = self.run_eval_and_update_best(eval_iteration)
+                    eval_log = self.run_eval_and_update_best(
+                        eval_iteration, full_eval=full_eval, quick_eval=quick_eval,
+                    )
                     step_log.update(eval_log)
-                    self.save_resume_checkpoint("latest_rl", itr=self.itr + 1)
+                    if full_eval:
+                        self.save_resume_checkpoint("latest_rl", itr=eval_iteration)
                     if self.itr < num_iterations - 1:
                         envs = self._make_envs(start_seeds=next_start_seeds)
 
@@ -1257,12 +1396,10 @@ class TrainReinFlowRLRoboTwinWorkspace:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
         except KeyboardInterrupt:
-            cprint(
-                f"[RL] Caught KeyboardInterrupt at itr={self.itr}, global_step={self.global_step}. "
-                "Saving resume checkpoint before exit.",
-                "yellow",
-            )
-            self.save_resume_checkpoint("latest_rl")
+            if self.training_scene_pool is None:
+                self.save_resume_checkpoint("latest_rl")
+            else:
+                cprint("[RL] Interrupted. Resume from the last saved training iteration.", "yellow")
             raise
         finally:
             if envs is not None:

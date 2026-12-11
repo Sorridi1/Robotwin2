@@ -18,7 +18,7 @@ rl:
     batch_size: 16
     update_interval: 1
     gradient_steps: 4  # Four noise optimizer steps after each complete PPO update.
-    learning_rate: 3.0e-6
+    learning_rate: 3.0e-6   #3.0e-6
     initial_warmup_steps: 0
     sample_all_steps: true
     log_diagnostics: true
@@ -35,9 +35,3 @@ rl:
     config_name: reinflow_rl_pointcloud_robotwin2_expert_interp
     alg_name: reinflow_rl_pointcloud_robotwin2_expert_interp
     policy_name: RAFE
-
-hydra:
-  run:
-    dir: ${oc.env:RAFE_OUTPUT_ROOT,outputs}/${exp_name}_seed${training.seed}
-  sweep:
-    dir: ${oc.env:RAFE_OUTPUT_ROOT,outputs}/${exp_name}_seed${training.seed}

@@ -930,15 +930,15 @@ class PPOManiFlowPointcloud(nn.Module):
         generator: Optional[torch.Generator] = None,
         initial_noise: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Fit only TCN sigma to expert interpolation transitions via Gaussian NLL.
+        """Fit only MLP/TCN sigma to expert interpolation transitions via Gaussian NLL.
 
         ``batch['action']`` is the entire raw expert chunk, normalized using the
         pretrained actor normalizer. Expert next states appear only as labels;
         observation, time and the current interpolated state condition sigma.
         """
-        if (self.noise_head_type != "residual_schedule" or self.noise_backbone != "tcn"
+        if (self.noise_head_type != "residual_schedule" or self.noise_backbone not in ("mlp", "tcn")
                 or self.noise_output_mode != "full" or not self.action_conditioned_noise):
-            raise ValueError("Expert interpolation requires an action-conditioned TCN residual_schedule noise head with full output")
+            raise ValueError("Expert interpolation requires an action-conditioned MLP/TCN residual_schedule noise head with full output")
         steps = list(range(self.learn_explore_noise_from, self.inference_steps))
         if not steps:
             raise ValueError("Expert interpolation has no learnable Flow steps; ft_denoising_steps must be positive")
@@ -959,7 +959,9 @@ class PPOManiFlowPointcloud(nn.Module):
         self.base_actor.eval()
         try:
             with torch.no_grad():
-                action = self.base_actor.normalizer["action"].normalize(raw_action).detach()
+                action = self.base_actor.normalizer["action"].normalize(raw_action).to(
+                    device=self.device, dtype=self.dtype,
+                ).detach()
                 vis_cond, cond_emb = self._encode_obs(batch["obs"])
                 vis_cond, cond_emb = vis_cond.detach(), cond_emb.detach()
                 x0 = (torch.randn(action.shape, device=action.device, dtype=action.dtype, generator=generator)
@@ -1195,6 +1197,10 @@ class PPOManiFlowPointcloud(nn.Module):
         return x
 
     def bc_anchor_loss(self, obs_dict: Dict[str, torch.Tensor]) -> torch.Tensor:
+        bc_loss, _ = self._action_regularization_losses(obs_dict, use_bc_loss=True, use_smoothness=False)
+        return bc_loss
+
+    def _action_regularization_losses(self, obs_dict, use_bc_loss, use_smoothness):
         batch_size = next(iter(obs_dict.values())).shape[0]
         initial_x = torch.randn(
             batch_size,
@@ -1204,11 +1210,22 @@ class PPOManiFlowPointcloud(nn.Module):
             dtype=self.dtype,
         )
         current = self._deterministic_normalized_action(self.base_actor, obs_dict, initial_x=initial_x)
-        with torch.no_grad():
-            old = self._deterministic_normalized_action(self.actor_old, obs_dict, initial_x=initial_x).to(
-                current.device
-            )
-        return F.mse_loss(current, old)
+        bc_loss = current.new_zeros(())
+        if use_bc_loss:
+            with torch.no_grad():
+                old = self._deterministic_normalized_action(self.actor_old, obs_dict, initial_x=initial_x).to(
+                    current.device
+                )
+            bc_loss = F.mse_loss(current, old)
+        smoothness_loss = current.new_zeros(())
+        if use_smoothness:
+            window = self._select_action_window(current).float()
+            if window.shape[-1] != 14 or window.shape[1] < 3:
+                raise ValueError("Action smoothness expects a bimanual 14-D joint action window of at least 3 steps")
+            # RoboTwin dual UR5 layout: left joints, left gripper, right joints, right gripper.
+            joint_targets = torch.cat((window[..., :6], window[..., 7:13]), dim=-1)
+            smoothness_loss = torch.diff(joint_targets, n=2, dim=1).square().mean()
+        return bc_loss, smoothness_loss
 
     def loss(
         self,
@@ -1222,6 +1239,7 @@ class PPOManiFlowPointcloud(nn.Module):
         use_bc_loss: bool = False,
         normalize_advantages: bool = True,
         learn_exploration_noise: bool = True,
+        use_action_smoothness: bool = False,
     ) -> Dict[str, torch.Tensor]:
         newlogprobs, entropy, noise_std = self.get_logprobs(
             obs_dict,
@@ -1264,7 +1282,11 @@ class PPOManiFlowPointcloud(nn.Module):
             ).mean()
 
         entropy_loss = -entropy.mean()
-        bc_loss = self.bc_anchor_loss(obs_dict) if use_bc_loss else torch.zeros_like(pg_loss)
+        bc_loss = torch.zeros_like(pg_loss)
+        if use_action_smoothness:
+            bc_loss, smoothness_loss = self._action_regularization_losses(obs_dict, use_bc_loss, use_smoothness=True)
+        elif use_bc_loss:
+            bc_loss = self.bc_anchor_loss(obs_dict)
 
         with torch.no_grad():
             approx_kl = ((ratio - 1.0) - logratio).mean()
@@ -1281,6 +1303,8 @@ class PPOManiFlowPointcloud(nn.Module):
             "noise_std": noise_std.detach(),
             "value_mean": newvalues.mean().detach(),
         }
+        if use_action_smoothness:
+            out["action_smoothness_loss"] = smoothness_loss
         for key, value in noise_stats.items():
             out[key] = value.detach()
         return out

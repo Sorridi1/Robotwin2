@@ -1,0 +1,31 @@
+env:
+  task_id: TwoRobotStackCube-v1
+  obs_mode: state
+  control_mode: pd_joint_delta_pos
+  reward_mode: normalized_dense
+  max_episode_steps: 100
+  eval_num_envs: 128
+
+data:
+  demo_source: rl
+  replay_backend: physx_cuda
+  replay_count: 1007
+  num_train_demos: 80
+  num_val_demos: 50
+
+model:
+  horizon: 8
+  n_obs_steps: 2
+  n_action_steps: 4
+  denoised_clip_value: 3.0
+  final_action_clip_value: 1.0
+
+bc:
+  num_steps: 8000
+  eval_interval: 2000
+  save_interval: 2000
+
+rl:
+  pretrained_checkpoint: /media/Elements1/ljj/RAFE_ManiSkill/outputs/bc/bc_TwoRobotStackCube-v1_rl_joint_delta_gpuobs_n80_fp32_seed0/checkpoints/best.ckpt
+  rollout_steps: 25
+  reconfig_reset_interval: 5

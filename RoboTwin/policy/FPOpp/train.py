@@ -36,7 +36,9 @@ def parse_config(argv=None):
             parser.error("--resume requires an FPO++ checkpoint")
         cfg = OmegaConf.create(payload["cfg"])
     else:
-        cfg = OmegaConf.load(args.config or POLICY_ROOT / "configs/fpopp_robotwin2.yaml")
+        cfg = OmegaConf.load(POLICY_ROOT / "configs/fpopp_robotwin2.yaml")
+        if args.config:
+            cfg = OmegaConf.merge(cfg, OmegaConf.load(args.config))
     OmegaConf.set_struct(cfg, True)
     cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(args.overrides))
     OmegaConf.set_struct(cfg, False)
@@ -64,7 +66,13 @@ def parse_config(argv=None):
         parser.error("rollout.backend must be serial or subprocess")
     if cfg.ppo.amp_dtype not in ("bfloat16", "float16"):
         parser.error("ppo.amp_dtype must be bfloat16 or float16")
-    if cfg.env.scene_validation.mode != "cheap":
+    scene_count = cfg.rollout.get("training_scene_count")
+    if scene_count is not None:
+        if type(scene_count) is not int or scene_count < int(cfg.rollout.n_envs):
+            parser.error("rollout.training_scene_count must cover all rollout workers")
+        if cfg.env.scene_validation.mode != "expert" or not cfg.rollout.get("training_scene_bank"):
+            parser.error("A fixed training pool requires expert mode and rollout.training_scene_bank")
+    elif cfg.env.scene_validation.mode != "cheap":
         parser.error("Use the shared cheap scene validator for this comparison")
     if cfg.validation.interval < 0 or cfg.validation.episodes < 1:
         parser.error("Invalid validation interval or episode count")
@@ -78,6 +86,8 @@ def parse_config(argv=None):
 def main():
     cfg, args = parse_config()
     if args.dry_run:
+        from fpopp.workspace import load_training_scene_pool
+        scene_pool = load_training_scene_pool(cfg)
         payload = load_payload(cfg.resume or cfg.checkpoint)
         policy_cfg = policy_configuration(payload)
         start = int(policy_cfg.n_obs_steps)-1
@@ -86,6 +96,7 @@ def main():
                           "maniflow_source": str(POLICY_ROOT.parent / "ManiFlow/ManiFlow"),
                           "policy_cfg": OmegaConf.to_container(policy_cfg, resolve=True),
                           "action_window": [start, end], "effective_action_steps": end-start,
+                          "training_scene_count": len(scene_pool["seeds"]) if scene_pool is not None else None,
                           "training_config": OmegaConf.to_container(cfg, resolve=True)}, ensure_ascii=False, indent=2))
         return
     from fpopp.workspace import Workspace

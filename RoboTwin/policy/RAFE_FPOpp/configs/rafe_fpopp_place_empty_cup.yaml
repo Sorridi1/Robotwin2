@@ -1,0 +1,108 @@
+# RAFE-FPO++ formal config for place_empty_cup (demo_messy_ur5, 0428 BC checkpoint).
+# Aligned 1:1 with place_empty_cup-fpopp-0428_tuned_clipped_1104_seed0 + calibrated RAFE v3 & bc_anchor.
+checkpoint: /media/Elements1/ljj/ManiFlow/outputs/place_empty_cup-maniflow_pointcloud_policy_robotwin2-0428_seed0/checkpoints/epoch=0500-val_loss=0.373935.ckpt
+resume: null
+state_key: ema_model
+task_name: place_empty_cup
+task_config: demo_messy_ur5
+device: cuda:0
+seed: 0
+output_dir: /media/Elements1/ljj/ManiFlow/outputs/place_empty_cup-rafe_fpopp-0428_seed0
+max_iterations: 100
+total_action_steps: 400000
+checkpoint_every: 1
+
+actor:
+  inference_steps: null
+  final_action_clip: 1.0
+  intermediate_clip: 1.5
+  huber_delta: 0.5
+
+fpo:
+  mc_samples: 8
+  mc_batch_size: 2
+  clip_coef: 0.01
+  old_loss_cap: 4.0
+  logratio_cap: 5.0
+  average_chunk: false
+  rollout_zero_latent: false
+  bc_anchor_coeff: 0.02
+
+rafe:
+  enabled: true
+  expert_dataset_path: /media/Elements1/ljj/ManiFlow/data/dataset/place_empty_cup-demo_messy_ur5-50.zarr
+  val_ratio: 0.01
+  pointcloud_color_aug_cfg:
+    aug_color: true
+    prob: 0.2
+    params: [0.3, 0.4, 0.5, 0.08]
+  base_sigma_schedule: linear
+  base_sigma_max: 0.042
+  base_sigma_min: 0.012
+  base_sigma_const: 0.02
+  sigma_min: 0.006
+  sigma_max: 0.08
+  min_sampling_denoising_std: 0.003
+  learn_explore_noise_from: 0
+  noise_backbone: tcn
+  noise_output_mode: full
+  noise_time_dim: 16
+  noise_time_scale: 1000.0
+  noise_model_dim: 128
+  noise_action_embed_dim: 64
+  noise_hidden_dims: [128, 128]
+  noise_activation: mish
+  action_conditioned_noise: true
+  tcn_kernel_size: 3
+  tcn_num_layers: 2
+  residual_scale: 1.0
+  zero_init_output: true
+  use_horizon_pos_emb: true
+  alpha: 0.25
+  ema_decay: 0.90
+  ratio_sq_max: 9.0
+  renorm_clamped_ratio: true
+  sample_all_steps: true
+  initial_warmup_steps: 64
+  update_interval: 1
+  gradient_steps: 16
+  batch_size: 16
+  noise_lr: 3.0e-4
+  weight_decay: 1.0e-2
+  max_grad_norm: 1.0
+
+rollout:
+  backend: subprocess
+  n_envs: 4
+  n_steps: 64
+  env_seed_stride: 1000
+  start_seed: null
+  shared_memory: true
+  worker_threads: 1
+  worker_timeout_sec: 1800
+
+ppo:
+  batch_size: 4
+  grad_accum_steps: 4
+  update_epochs: 2
+  critic_warmup_iterations: 4
+  actor_lr: 3.0e-6
+  actor_eps: 1.0e-5
+  critic_lr: 5.0e-4
+  gamma: 0.99
+  gae_lambda: 0.95
+  reward_scale_running: true
+  reward_scale_const: 1.0
+  vf_coef: 0.5
+  max_grad_norm: 1.0
+  use_amp: true
+  amp_dtype: bfloat16
+
+validation:
+  interval: 20
+  run_final: true
+  seed_file: /media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds_validation_shared.json
+  seed: 20
+  episodes: 100
+  scene_selection: rl
+  max_seed_tries: 10000

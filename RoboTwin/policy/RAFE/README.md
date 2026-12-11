@@ -15,6 +15,16 @@ RAFE checkpoint 中的 `enabled:false` 元数据只在加载时丢弃；带参�
 噪声现使用无 `tanh` 的 log residual：先对 `log(base_sigma)+raw_delta` 限幅，
 再取指数。DGN 原文、官方实现参数及调参入口见 [DGN_REFERENCE.md](DGN_REFERENCE.md)。
 
+`beat_block_hammer` 已接入抓锤、抬升、对准及接触的进度奖励和独立训练配置。
+任务分析、现有数据/权重、统一评估 cohort 与运行命令见
+[BEAT_BLOCK_HAMMER.md](BEAT_BLOCK_HAMMER.md)。快速启动：
+`bash scripts/train_beat_block_hammer.sh rafe-hammer 0 0 logging.mode=disabled`。
+
+`lift_pot` 也已接入独立的双臂接近、闭爪、抬升与姿态奖励，沿用当前 200 步上限，
+并复用 ManiFlow 的 lift_pot 专家评估场景。配置和验证说明见
+[LIFT_POT.md](LIFT_POT.md)。启动：
+`bash scripts/train_lift_pot.sh rafe-pot 0 0 logging.mode=disabled`。
+
 ## 算法与代码位置
 
 所有下列路径均相对于 `RoboTwin/policy/RAFE`。
@@ -35,11 +45,10 @@ RAFE checkpoint 中的 `enabled:false` 元数据只在加载时丢弃；带参�
 | `__init__.py`, `deploy_policy.py`, `deploy_ppo_actor_policy.py`, `deploy_policy.yml` | 注册 RAFE，延迟 simulator 导入、优先本地源码、定位本方法输出；PPO 部署严格加载 |
 | `scripts/train_rl_policy.sh`, `scripts/train_policy.sh`, `train_eval_robotwin2.sh` | RAFE 输出/评估路径，保留原训练评估调用方式 |
 | `scripts/check_expert_interpolation.py` | 真实预训练权重 + 真实专家数据的 CPU/GPU 更新、采样及可选恢复检查 |
-| `tests/` | 数学、梯度隔离、概率一致性、真实 Zarr loader 与小型 PPO/恢复闭环测试 |
 | `ManiFlow/setup.py` | 分发名称 `rafe-maniflow`；运行不依赖重新安装 |
 
 其余 `ManiFlow/` 源码、原配置、数据处理和场景验证脚本直接复制复用。
-仓库根 `.gitignore` 仅增加 RAFE 测试/cohort 的追踪例外，并忽略训练输出。
+仓库保留固定评估 cohort；测试副本、Python 缓存和训练输出不上传 Git。
 
 1. `A = checkpoint_normalizer['action'].normalize(batch['action'])`，保留原始完整
    `[B,H,Da]` 动作块；同一次监督的所有 step 共用一份 `X0 ~ N(0,I)`。
@@ -101,6 +110,11 @@ BC reference 沿用原逻辑，从
 不可变的预训练 checkpoint 重建。物理环境内部状态未序列化；跨进程恢复时
 沿用原环境重新创建行为，不承诺恢复相同物理轨迹。
 
+Normalizer 恢复 CPU checkpoint 时会保留目标模型原有的 device/dtype，避免把
+已经在 CUDA 上的归一化参数重建到 CPU。专家动作归一化后也显式对齐 Actor
+设备，保证 `X0` 与独立噪声 RNG 使用同一设备；不改变随机种子或丢弃 RNG 状态。
+此修复兼容现有版本 2 checkpoint，无需重新训练。
+
 ## 训练、对照与评估
 
 以下命令从仓库根执行，使用当前机器已存在的 checkpoint、数据和 Python。
@@ -109,7 +123,6 @@ BC reference 沿用原逻辑，从
 ```bash
 cd /home/ljj/code/Robotwin2/RoboTwin/policy/RAFE
 PYTHON_BIN=/opt/shared/Prog/anaconda3/envs/maniflow/bin/python \
-EVAL_SCENE_SELECTION=rl \
 bash scripts/train_rl_policy.sh \
   reinflow_rl_pointcloud_robotwin2_expert_interp \
   place_empty_cup demo_messy_ur5 50 expert-interp 0 0 \
@@ -119,17 +132,51 @@ bash scripts/train_rl_policy.sh \
   logging.mode=disabled
 ```
 
-默认输出 `RAFE/outputs/<task>-<config>-<addition>_seed<seed>/`。可设置
+默认输出 `/media/Elements1/ljj/ManiFlow/outputs/<task>-<config>-<addition>_seed<seed>/`。可设置
 `RAFE_OUTPUT_ROOT` 或 `RAFE_RUN_DIR`，定期评估会传递真实 run directory。
+训练、Actor 导出、定期评估和独立评估均使用同一输出目录。
+脚本直接读写外置盘，无需在 `policy/RAFE` 下保留 `outputs` 目录或软链接。
+清理 RAFE 源码目录下的输出入口不会影响外置盘上的实验结果。
+其中 `checkpoints/` 保存 `latest_rl.ckpt`（续训）、`latest.ckpt`（最新 Actor）
+和 `best.ckpt`（最佳 Actor）。专家评估结果保存到 `eval_results/epoch_N/`，
+RL 评估结果保存到其 `scene_rl/` 子目录，`metrics.jsonl` 保存训练指标。
+checkpoint 保存前检查可用空间，先在同目录写完临时文件并同步，再原子替换。
+空间不足或序列化失败会清理临时文件并保留上一个有效 checkpoint。并行训练时
+仍需为各 run 的临时续训文件预留空间；当前每个续训文件约 2 GiB。
+导出 Actor 的 `model`、`ema_model` 指向同一份权重存储，两个加载入口都保留，
+单个导出文件从约 1.35 GiB 减到约 0.675 GiB，不改变权重或推理结果。
+导出 Actor 的 `cfg.policy` 同时记录 PPO 实际使用的推理步数、
+`denoised_clip_value` 和 `final_action_clip_value`；普通部署的 ODE 在每步更新后
+执行相同的均值裁剪，最后在动作反归一化前执行最终裁剪。评估仍关闭逐步探索
+噪声，并保留原始高斯初始 latent。旧 RL 导出通过评估加载器从 checkpoint 的
+`rl.actor` 恢复这些设置，无需改写权重；纯 SFT checkpoint 默认保持原生不裁剪。
+旧 RL checkpoint 的新评估结果可能因此改变，比较时应让同一批候选使用修复后
+的评估路径，不能将旧分数直接与新分数混合选择 best。
+如果在周期评估前保存成功、随后因写盘等错误退出，续训时先补做缺失的评估并
+记录其原始 `global_step`，再继续下一轮，避免 SR/AULC 曲线漏掉该评估点。
 默认启用定期评估；`EVAL=true` 额外执行训练后的评估，`TRAIN=false EVAL=true`
 可独立评估已有 run。`RL_EVAL_POLICY_NAME=RAFE.deploy_ppo_actor_policy` 可显式
 评估带 Noise Head 的 resume checkpoint，此时相应设置 `EVAL_CKPT_TAG=latest_rl`。
 
 训练场景默认 `rl.env.expert_check=false, rl.env.scene_validation.mode=cheap`，
-仅检查合法性，不执行专家轨迹。RAFE 的 RL 脚本、训练后评估脚本和部署 YAML
-均默认选择 `rl` 场景；也可显式设置 `EVAL_SCENE_SELECTION=rl`。
-评估会检查初始状态合法性，再运行待评估策略，不以专家能否成功筛选场景。
-共享 seed bank 中 `expert`、`rl`、`expert_fail` 和 `baseline_fail` 为不同组。
+仅检查合法性，不执行专家轨迹。训练中的定期评估以 `rl.eval` 为准；当前
+`scene_selection: expert`、`scene_seed_file: .../eval_scene_seeds.json`，
+每 20 轮回放标准种子库中与 0428 相同的 100 个专家场景。
+
+`expert_interp` 通过 `defaults` 继承基础文件
+`ManiFlow/maniflow/config/reinflow_rl_pointcloud_robotwin2.yaml` 的设置。
+`EVAL_SCENE_SELECTION` 是环境变量别名，对应 `rl.eval.scene_selection`；
+`EVAL_SCENE_SEED_FILE` 对应 `rl.eval.scene_seed_file`。脚本只转发显式设置的
+环境变量，不再用默认值覆盖场景、种子库、评估次数、评估 seed、cache 等设置。
+`training.debug`、`logging.mode` 和 `logging.name` 也保留 YAML 值；显式传入
+`DEBUG=true` 时才启用 debug 并切换离线日志。PPO、噪声学习、训练场景筛选参数
+均由 YAML 决定，命令末尾的 Hydra overrides 可显式覆盖这些参数。
+任务、训练 seed、GPU、实验名和预训练 checkpoint 仍由启动参数指定。
+
+独立评估（包括 `EVAL=true` 的额外训练后评估）的场景默认值来自
+`deploy_policy.yml` 的 `eval_scene_selection`、`eval_scene_seed_file` 等字段，
+也仅在显式设置对应环境变量时才覆盖。它与训练中定期评估的 `rl.eval` 是
+两个配置入口。以下命令显式评估 RL 场景，用作额外对照：
 
 先单独评估 0428 预训练基线（100 个 RL 合法场景）：
 
@@ -146,7 +193,7 @@ VK_ICD_FILENAMES="$PWD/policy/ManiFlow/scripts/nvidia_icd.json" \
   --addition_info 0428 --alg_name maniflow_pointcloud_policy_robotwin2 \
   --ckpt_tag 'epoch=0500-val_loss=0.373935' \
   --eval_scene_selection rl --eval_num_episodes 100 \
-  --eval_scene_seed_file /media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds.json
+  --eval_scene_seed_file /media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds_rl_v2.json
 ```
 
 这条命令对应已存在的
@@ -167,15 +214,34 @@ bash scripts/train_rl_policy.sh \
 RAFE 实验名称必须与训练一致；如果已有 run 存在其他目录，设置
 `RAFE_RUN_DIR=/absolute/path/to/run`。`best` 是定期评估选出的导出 Actor，
 `latest` 是最近保存的导出 Actor；仅有 `latest_rl.ckpt` 时应先使用对应的
-PPO 部署入口。上述 0428 和 RAFE 命令使用同一份 RL 场景 bank，便于比较。
+PPO 部署入口。上述 0428 和 RAFE 命令回放同一份原始 100 个 RL 种子，便于比较。
 
-| 配置后缀 | 噪声更新 | Flow 更新 |
-|---|---|---|
-| `fixed_sigma` | 固定 linear schedule，`residual_scale=0,noise_lr=0` | PPO |
-| `ppo_sigma` | 原 TCN 经 PPO 更新 | PPO |
-| `expert_interp` | 同 TCN 经独立专家 Gaussian NLL 更新 | PPO |
+RL 场景评估使用
+`/media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds_rl_v2.json`。
+已核对其 RL 组与旧 `eval_scene_seeds.json` 的 100 个种子、顺序、场景记录
+和合法性规则完全相同，仅 `scene_identity` 不同；v2 的指纹与当前环境匹配。
+指纹由环境参数、合法性规则及相关源码的路径和内容共同计算。旧指纹不匹配
+会阻止直接读取旧 RL 组，但不能据此判断种子或物理场景已经改变。旧库未保存
+逐文件指纹，因此无法仅从该哈希确定具体哪一项历史输入发生变化。
+RL 评估直接复用已存在的 v2 文件，无需重新收集，也不修改旧库或绕过指纹校验。
+标准库 `eval_scene_seeds.json` 的专家组与当前环境匹配，当前定期评估直接
+读取该组。独立评估若要切换为专家场景，可修改 `deploy_policy.yml`，或显式
+设置 `EVAL_SCENE_SELECTION=expert` 和标准种子库路径。
+`EVAL_SCENE_MANIFEST` 和 `EVAL_SCENE_VALIDATION_CONFIG` 留空或设置为 `null`
+即可直接使用种子库及其中保存的规则，不再自动选择仓库内的固定名单。
+`eval_cohorts/` 的旧文件仍可通过显式参数使用；原种子文件保持不变。
 
-替换命令的配置名即可运行对照。固定噪声保留同样 TCN 参数量，但零 residual
+| 论文实验组 | 配置后缀 | 额外 override | 噪声更新 | Flow 更新 |
+|---|---|---|---|---|
+| Fixed schedule | `fixed_sigma` | 无 | 固定 linear schedule，`residual_scale=0,noise_lr=0` | PPO |
+| MLP + PPO | `ppo_sigma` | `rl.actor.noise_backbone=mlp` | PPO | PPO |
+| TCN + PPO | `ppo_sigma` | `rl.actor.noise_backbone=tcn` | PPO | PPO |
+| MLP + Expert NLL | `expert_interp` | `rl.actor.noise_backbone=mlp` | 独立专家 Gaussian NLL | PPO |
+| TCN + Expert NLL (RAFE) | `expert_interp` | `rl.actor.noise_backbone=tcn` | 独立专家 Gaussian NLL | PPO |
+
+替换命令的配置名并添加表中的 override 即可运行五组对照。MLP 与 TCN 共用
+相同的条件输入、完整动作块输出和 log residual 参数化；MLP 对每个 horizon
+token 应用共享网络，TCN 跨 horizon 卷积。固定噪声保留同样 TCN 参数量，但零 residual
 scale 使输出等于固定 schedule，参数无噪声梯度和更新。对照使用相同 checkpoint、
 任务、seed、推理步数、Actor LR、rollout/PPO 预算和评估场景 bank。
 
@@ -190,13 +256,6 @@ scale 使输出等于固定 schedule，参数无噪声梯度和更新。对照�
   梯度范数、更新次数/耗时、逐 step sigma/MSE、可表达区间和饱和比例用于诊断。
 
 ## 小规模验证
-
-最小自动化闭环（不需要 GPU 或物理仿真）：
-
-```bash
-cd /home/ljj/code/Robotwin2
-/opt/shared/Prog/anaconda3/envs/maniflow/bin/python -m pytest RoboTwin/policy/RAFE/tests -q
-```
 
 真实预训练模型与专家数据，监督全部 10 个 step，更新、采样并检查完整恢复：
 
@@ -216,32 +275,5 @@ cd /home/ljj/code/Robotwin2
   RoboTwin/policy/RAFE/scripts/check_rl_simulation.py --backend serial --n-envs 1 --steps 1
 ```
 
-已运行 A–E 自动化测试（真实 adapter/TCN/Zarr/optimizer/checkpoint，小型
-Actor/Critic 和 toy rollout）、无动作参考网络结构检查、原始 ManiFlow
-checkpoint 的严格加载与预测一致性、optimizer 迁移/恢复和评估配置回归。
-原 ReferenceFlow 功能测试已从 RAFE 副本删除，因为相应功能已移除；原
-ManiFlow 目录不受影响。
-
-无 tanh 参数化、旧状态拒绝与原功能组合测试 **115 passed**。真实 181M 无参考 checkpoint 和专家 Zarr
-再次通过全部 10 步 NLL 更新、采样与保存/恢复，确认
-`no_action_reference_modules=true`；初次 NLL 为 `-1.3006`，噪声参数正常更新。
-
-```bash
-PYTHONPATH=RoboTwin/policy/RAFE/ManiFlow \
-/opt/shared/Prog/anaconda3/envs/maniflow/bin/python -m pytest \
-  RoboTwin/policy/RAFE/tests \
-  RoboTwin/policy/RAFE/ManiFlow/tests/test_ppo_optimizer.py \
-  RoboTwin/policy/RAFE/ManiFlow/tests/test_eval_checkpoint.py \
-  RoboTwin/policy/RAFE/ManiFlow/tests/test_baseline_failure_selection.py \
-  RoboTwin/policy/RAFE/ManiFlow/tests/test_rl_progress.py -q
-```
-
-训练脚本也已通过 `--cfg job` 检查，包含带 `=` 的 checkpoint 文件名，确认
-Hydra override、RAFE 输出目录、无参考配置及部署 policy 名能正确解析。
-
-当前 CUDA 不可用，真实仿真尝试失败于 `No CUDA GPUs are available`，继而
-`CuroboPlanner` 导入失败。尚未验证完整物理训练、GPU AMP 和真实 Actor
-成功率提升。新参数化的单批全 step 诊断约 89.7% 的逐元素残差低于 sigma 下限，
-约 3.0% 高于 sigma 上限；这只是初次小批检查，不能说明长期训练趋势。
-优先观察日志，再决定是否显式调整 sigma 范围；`residual_scale` 不再限制范围。实现未
-添加正则或改变损失。该方法只检验残差尺度引导探索的假设，不预设它提高收益。
+上述诊断脚本保留，按需运行；训练、部署和评估不依赖已清理的测试文件。
+完整仿真诊断需要可用的 CUDA、SAPIEN 和 Curobo 环境。

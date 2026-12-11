@@ -14,6 +14,8 @@ import yaml
 
 from maniflow.common.robotwin_seed_cache import ExpertSeedCache, seed_cache_fingerprint
 from maniflow.env.robotwin.scene_validator import CheapSceneValidator, SceneValidationResult
+from maniflow.env.robotwin.beat_block_hammer_reward import BeatBlockHammerReward
+from maniflow.env.robotwin.lift_pot_reward import LiftPotReward
 
 
 ROBOTWIN_ROOT = Path(__file__).resolve().parents[6]
@@ -60,6 +62,8 @@ class RoboTwinRLEnv:
         n_action_steps: int = 16,
         seed: int = 0,
         start_seed: Optional[int] = None,
+        training_scene_seeds=None,
+        training_scene_fingerprint: Optional[str] = None,
         reward_mode: str = "sparse_success",
         reward_agg_method: str = "sum",
         expert_check: bool = True,
@@ -78,6 +82,7 @@ class RoboTwinRLEnv:
         reward_contact_cost_weight: float = 0.0,
         reward_time_cost: float = 0.0,
         reward_use_task_progress_fallback: bool = True,
+        task_reward: Optional[Dict] = None,
         head_pointcloud_only: bool = False,
         render_on_observation_only: bool = False,
         rendering: Optional[Dict] = None,
@@ -101,7 +106,18 @@ class RoboTwinRLEnv:
         self.n_obs_steps = n_obs_steps
         self.n_action_steps = n_action_steps
         self.seed = seed
+        self.training_scene_seeds = None if training_scene_seeds is None else tuple(training_scene_seeds)
+        self._seed_cycle_index = None
+        self._seed_cycle = None
         self.next_seed = int(start_seed if start_seed is not None else 100000 * (1 + seed))
+        if self.training_scene_seeds is not None:
+            if (not self.training_scene_seeds
+                    or any(type(value) is not int or value < 0 for value in self.training_scene_seeds)
+                    or len(set(self.training_scene_seeds)) != len(self.training_scene_seeds)):
+                raise ValueError("Expected distinct nonnegative training scene seeds")
+            self.next_seed = 0 if start_seed is None else int(start_seed)
+            if self.next_seed < 0:
+                raise ValueError("Training scene cursor must be nonnegative")
         self.reward_mode = reward_mode
         self.reward_agg_method = reward_agg_method
         self.expert_check = expert_check
@@ -138,6 +154,17 @@ class RoboTwinRLEnv:
         self.reward_contact_cost_weight = float(reward_contact_cost_weight)
         self.reward_time_cost = float(reward_time_cost)
         self.reward_use_task_progress_fallback = bool(reward_use_task_progress_fallback)
+        self._hammer_reward = (
+            BeatBlockHammerReward(**dict(task_reward or {}))
+            if task_name == "beat_block_hammer" and self.reward_use_task_progress_fallback
+            and reward_mode != "sparse_success" else None
+        )
+        self._pot_reward = (
+            LiftPotReward(**dict(task_reward or {}))
+            if task_name == "lift_pot" and self.reward_use_task_progress_fallback
+            and reward_mode != "sparse_success" else None
+        )
+        self._task_progress = {}
 
         self._prev_cwd = os.getcwd()
         os.chdir(ROBOTWIN_ROOT)
@@ -163,16 +190,20 @@ class RoboTwinRLEnv:
             Path(self.base_args["left_robot_file"]) / "config.yml",
             Path(self.base_args["right_robot_file"]) / "config.yml",
         ])
-        fingerprint = (
+        self.scene_fingerprint = (
             seed_cache_fingerprint(
                 {**self.base_args, "scene_validation": {
                     **self.scene_validator.config, "mode": self.validation_mode,
                 }}, sources, expert_seed_cache_namespace,
             )
-            if expert_seed_cache_mode != "off" else "disabled"
+            if expert_seed_cache_mode != "off" or self.training_scene_seeds is not None else "disabled"
         )
+        if self.training_scene_seeds is not None and (
+            self.validation_mode != "expert" or training_scene_fingerprint != self.scene_fingerprint
+        ):
+            raise ValueError("Training scene pool was not verified with this expert environment configuration")
         self.expert_seed_cache = ExpertSeedCache(
-            expert_seed_cache_dir, fingerprint, mode=expert_seed_cache_mode,
+            expert_seed_cache_dir, self.scene_fingerprint, mode=expert_seed_cache_mode,
         )
         self.last_reset_info = {}
         self._reset_validation_stats()
@@ -293,7 +324,8 @@ class RoboTwinRLEnv:
 
     def _reset_validation_stats(self):
         self.last_validation_info = {
-            "validation_mode": self.validation_mode, "validation_attempts": 0,
+            "validation_mode": "expert_pool" if self.training_scene_seeds is not None else self.validation_mode,
+            "validation_attempts": 0,
             "rejected_count": 0, "accepted_seed": None, "validation_time_sec": 0.0,
             "setup_demo_count": 0, "play_once_count": 0, "setup_time_sec": 0.0,
             "cache_hits": 0, "cache_misses": 0, "rejection_reasons": {},
@@ -404,6 +436,8 @@ class RoboTwinRLEnv:
     def _current_stage_reward(self) -> float:
         fn = getattr(self.task_env, "stage_reward", None)
         if fn is None or not callable(fn):
+            if self.task_name in ("beat_block_hammer", "lift_pot"):
+                return self._current_progress_value()
             return 0.0
         try:
             return float(fn())
@@ -419,6 +453,12 @@ class RoboTwinRLEnv:
                 pass
         if not self.reward_use_task_progress_fallback:
             return 0.0
+        if self._hammer_reward is not None:
+            self._task_progress = self._hammer_reward.evaluate(self.task_env)
+            return self._task_progress["progress"]
+        if self._pot_reward is not None:
+            self._task_progress = self._pot_reward.evaluate(self.task_env)
+            return self._task_progress["progress"]
         if self.task_name == "place_empty_cup":
             return self._place_empty_cup_progress_value()
         return 0.0
@@ -475,7 +515,7 @@ class RoboTwinRLEnv:
             return 0.0
 
     def _finish_reset(self, episode_info):
-        if self.language_conditioned or self.validation_mode == "expert":
+        if self.language_conditioned or (self.validation_mode == "expert" and self.training_scene_seeds is None):
             instruction = self._sample_instruction(episode_info)
             if instruction is not None:
                 self.task_env.set_instruction(instruction=instruction)
@@ -483,6 +523,11 @@ class RoboTwinRLEnv:
         self._success_seen = False
         self._initial_place_empty_cup_xy_dist = None
         self._initial_place_empty_cup_z = None
+        self._task_progress = {}
+        if self._hammer_reward is not None:
+            self._hammer_reward.reset(self.task_env)
+        if self._pot_reward is not None:
+            self._pot_reward.reset(self.task_env)
         self._last_stage_reward = self._current_stage_reward()
         self._last_progress_value = self._current_progress_value()
         observation = self.task_env.get_obs()
@@ -492,22 +537,36 @@ class RoboTwinRLEnv:
         self.test_num += 1
         return self._stack_last_n_obs()
 
+    def _next_scene_candidate(self):
+        if self.training_scene_seeds is None:
+            candidate = self.next_seed
+            self.next_seed += 1
+            return candidate
+        cycle, index = divmod(self.next_seed, len(self.training_scene_seeds))
+        if cycle != self._seed_cycle_index:
+            rng = np.random.default_rng([self.seed, cycle])
+            self._seed_cycle = rng.permutation(self.training_scene_seeds).tolist()
+            self._seed_cycle_index = cycle
+        return self._seed_cycle[index]
+
     def reset(self, seed: Optional[int] = None):
         self.last_reset_info = {}
         self._reset_validation_stats()
+        fixed_pool = self.training_scene_seeds is not None
         if seed is not None:
+            if fixed_pool:
+                raise ValueError("A fixed training scene pool controls reset seeds")
             self.next_seed = int(seed)
         if self._has_active_env:
             self._close_active_env()
 
         observation_failures = 0
         try:
-            for _ in range(self.max_seed_tries):
-                candidate = self.next_seed
-                self.next_seed = candidate + 1
+            for _ in range(self.camera_allocation_retries if fixed_pool else self.max_seed_tries):
+                candidate = self._next_scene_candidate()
                 self.last_validation_info["validation_attempts"] += 1
                 try:
-                    if self.validation_mode == "expert":
+                    if self.validation_mode == "expert" and not fixed_pool:
                         valid, metadata = self.validate_seed(candidate)
                         if not valid:
                             cached = metadata.get("scene_validation", {})
@@ -541,6 +600,8 @@ class RoboTwinRLEnv:
                                 self._close_active_env()
                                 continue
                     obs = self._finish_reset(metadata)
+                    if fixed_pool:
+                        self.next_seed += 1
                     self.last_validation_info["accepted_seed"] = candidate
                     if (self.last_validation_info["rejected_count"]
                             and self.scene_validation.get("log_rejection_reason", True)):
@@ -558,6 +619,8 @@ class RoboTwinRLEnv:
                     logger.warning("%s; transient failure not cached", exc)
                 except Exception as exc:
                     if _is_unstable_setup(exc):
+                        if fixed_pool:
+                            raise RuntimeError(f"Prevalidated training scene {candidate} failed to initialize") from exc
                         result = SceneValidationResult(
                             False, "unstable_setup", {"exception_type": type(exc).__name__},
                         )
@@ -574,7 +637,8 @@ class RoboTwinRLEnv:
                             # A resource error is not evidence that this seed is invalid.
                             logger.warning("Camera allocation failed for seed %s; retrying same seed", candidate)
                             self._recreate_task_env()
-                            self.next_seed = candidate
+                            if not fixed_pool:
+                                self.next_seed = candidate
                             continue
                     logger.exception("Scene initialization failed: seed=%s type=%s", candidate, type(exc).__name__)
                     self._close_active_env(clear_cache=True)
@@ -700,6 +764,8 @@ class RoboTwinRLEnv:
             "take_action_cnt": int(getattr(self.task_env, "take_action_cnt", 0)),
             "step_lim": int(self.task_env.step_lim) if self.task_env.step_lim is not None else None,
         }
+        if self._task_progress and self.reward_mode != "sparse_success":
+            info["task_progress"] = dict(self._task_progress)
         return self._stack_last_n_obs(), reward, terminated, truncated, info
 
     def close(self, clear_cache: bool = False):

@@ -12,7 +12,8 @@ seed=${6}
 gpu_id=${7}
 
 exp_name=${task_name}-${alg_name}-${addition_info}
-run_dir="${RAFE_OUTPUT_ROOT:-$(pwd)/outputs}/${exp_name}_seed${seed}"
+export RAFE_OUTPUT_ROOT="${RAFE_OUTPUT_ROOT:-/media/Elements1/ljj/ManiFlow/outputs}"
+run_dir="${RAFE_RUN_DIR:-${RAFE_OUTPUT_ROOT}/${exp_name}_seed${seed}}"
 
 
 
@@ -50,5 +51,3 @@ python train_maniflow_robotwin2_workspace.py \
     checkpoint.save_ckpt=${save_ckpt} \
     expert_data_num=${expert_data_num} \
     setting=${setting}
-    
-   

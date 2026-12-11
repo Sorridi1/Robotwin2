@@ -19,6 +19,7 @@ from maniflow.common.robotwin_env_pool import SerialEnvPool, SubprocessEnvPool
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config-name", default="reinflow_rl_pointcloud_robotwin2")
     parser.add_argument("--backend", choices=("serial", "subprocess"), default="subprocess")
     parser.add_argument("--n-envs", type=int, default=2)
     parser.add_argument("--steps", type=int, default=2)
@@ -32,16 +33,23 @@ def main():
         parser.error("n-envs and steps must be positive")
     OmegaConf.register_new_resolver("eval", eval, replace=True)
     with hydra.initialize_config_dir(config_dir=str(POLICY_ROOT / "ManiFlow/maniflow/config"), version_base="1.2"):
-        cfg = hydra.compose(config_name="reinflow_rl_pointcloud_robotwin2", overrides=[
-            "task_name=place_empty_cup", "setting=demo_messy_ur5", "training.seed=0",
+        cfg = hydra.compose(config_name=args.config_name, overrides=[
+            "training.seed=0",
             f"rl.env.scene_validation.mode={'expert' if args.expert_check else args.validation_mode}",
             "rl.env.expert_seed_cache_dir=/tmp/maniflow-simulation-check-seeds",
             *args.overrides,
         ])
+    if cfg.task_name is None:
+        cfg.task_name = "place_empty_cup"
+    if cfg.setting == "none":
+        cfg.setting = cfg.task_config
     configs = []
+    configured_start = cfg.rl.rollout.get("start_seed")
+    start_seed = int(configured_start) if configured_start is not None else 100000 * (1 + int(cfg.training.seed))
     for index in range(args.n_envs):
         config = OmegaConf.to_container(cfg.rl.env, resolve=True)
-        config.update(seed=index, start_seed=100000 + index * 1000)
+        config.update(seed=int(cfg.training.seed) + index,
+                      start_seed=start_seed + index * int(cfg.rl.rollout.env_seed_stride))
         if args.legacy_sensors:
             config.update(head_pointcloud_only=False, render_on_observation_only=False)
         configs.append(config)
@@ -73,6 +81,8 @@ def main():
                 "rewards": [value[1] for value in results],
                 "terminated": [value[2] for value in results],
                 "truncated": [value[3] for value in results],
+                "reward_terms": [value[4]["reward_terms"] for value in results],
+                "task_progress": [value[4].get("task_progress", {}) for value in results],
                 "qpos": [value["agent_pos"][-1].tolist() for value in obs],
                 "worker_env_sec_sum": sum(value[4]["perf/env_step_sec"] for value in results),
                 "reset_sec_sum": sum(value[4]["perf/reset_sec"] for value in results),

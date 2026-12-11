@@ -1,0 +1,12 @@
+# Fixed Linear Schedule + PPO baseline
+rl:
+  method: fixed
+  ppo:
+    ent_coef: 0.0
+  noise:
+    base_sigma_schedule: linear
+    base_sigma_max: 0.025
+    base_sigma_min: 0.012
+    sigma_min: 0.006
+    sigma_max: 0.06
+    min_sampling_denoising_std: 0.006

@@ -54,7 +54,7 @@ def _resolve_run_dir(usr_args):
     seed = usr_args["training_seed"]
     exp_name = f"{task_name}-{alg_name}-{addition_info}"
     return os.environ.get("RAFE_RUN_DIR") or os.path.join(
-        os.environ.get("RAFE_OUTPUT_ROOT", os.path.join(parent_directory, "outputs")),
+        os.environ.get("RAFE_OUTPUT_ROOT", "/media/Elements1/ljj/ManiFlow/outputs"),
         exp_name + f"_seed{seed}",
     )
 

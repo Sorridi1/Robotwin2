@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$#" -lt 3 ]; then
-  echo "Usage: bash eval.sh CHECKPOINT TASK TASK_CONFIG [EVAL_SEED=10] [GPU_ID=0|visible] [--override value ...]" >&2
+  echo "Usage: bash eval.sh CHECKPOINT TASK TASK_CONFIG [EVAL_SEED=0] [GPU_ID=0|visible] [--override value ...]" >&2
   exit 2
 fi
 FPOPP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,7 +9,7 @@ ROBOTWIN_DIR="$(cd "${FPOPP_DIR}/../.." && pwd)"
 checkpoint_path="$(realpath "$1")"
 task_name="$2"
 task_config="$3"
-eval_seed="${4:-10}"
+eval_seed="${4:-0}"
 gpu_id="${5:-0}"
 if [ "$#" -ge 5 ]; then shift 5; else set --; fi
 if [ "${gpu_id}" != visible ]; then export CUDA_VISIBLE_DEVICES="${gpu_id}"; fi

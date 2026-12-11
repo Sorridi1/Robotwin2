@@ -48,16 +48,13 @@ def get_model(usr_args):
     with hydra.initialize_config_dir(config_dir=config_path, version_base='1.2'):
         cfg = compose(config_name=config_name)
 
-    # now = datetime.now()
-    # run_dir = f"data/outputs/{now:%Y.%m.%d}/{now:%H.%M.%S}_{usr_args['config_name']}_{usr_args['task_name']}"
-
     task_name = usr_args['task_name']
     alg_name = usr_args['alg_name']
     addition_info = usr_args['addition_info']
     seed = usr_args['training_seed']
     exp_name = f"{task_name}-{alg_name}-{addition_info}"
     run_dir = os.environ.get("RAFE_RUN_DIR") or os.path.join(
-        os.environ.get("RAFE_OUTPUT_ROOT", os.path.join(parent_directory, "outputs")),
+        os.environ.get("RAFE_OUTPUT_ROOT", "/media/Elements1/ljj/ManiFlow/outputs"),
         exp_name + f"_seed{seed}",
     )
 

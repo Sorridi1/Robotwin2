@@ -37,16 +37,21 @@ class EvaluationModel:
         self.zero_latent = bool(arguments.get("zero_latent", False))
         self.history = deque(maxlen=int(policy.n_obs_steps))
         self.episode_index = -1
+        scene_selection = arguments.get("eval_scene_selection", "expert")
+        allow_training_seed_overlap = bool(arguments.get("eval_allow_training_seed_overlap", False))
+        overlapping_seeds = set()
         seeds = set(payload.get("training_seeds", []))
         bank_path = arguments.get("eval_scene_seed_file")
         if bank_path and Path(bank_path).expanduser().is_file():
             state = json.loads(Path(bank_path).expanduser().read_text())
-            key = "/".join((arguments["task_name"], arguments["task_config"], arguments.get("eval_scene_selection", "rl")))
+            key = "/".join((arguments["task_name"], arguments["task_config"], scene_selection))
             cohort = state.get("cohorts", {}).get(key, {})
             selected = {int(scene["seed"]) for scene in cohort.get("scenes", [])[:int(arguments.get("eval_num_episodes", 100))]}
-            if selected.intersection(seeds):
-                raise ValueError("Evaluation bank overlaps actual training seeds; use an independent shared bank")
-        protocol_path = reserve_results(self.run_dir, self.epoch, arguments.get("eval_scene_selection", "rl"))
+            overlapping_seeds = selected.intersection(seeds)
+            if overlapping_seeds and not allow_training_seed_overlap:
+                raise ValueError("Evaluation bank overlaps actual training seeds; use an independent shared bank "
+                                 "or set --eval_allow_training_seed_overlap True for a shared comparison cohort")
+        protocol_path = reserve_results(self.run_dir, self.epoch, scene_selection)
         # Preserve validator provenance when an explicit output subdirectory is used.
         archive = Path(self.run_dir) / ".hydra"
         archive.mkdir(parents=True, exist_ok=True)
@@ -60,7 +65,10 @@ class EvaluationModel:
             OmegaConf.save(cfg, config_path)
         protocol = {"checkpoint": str(path), "policy_cfg": OmegaConf.to_container(policy_cfg, resolve=True),
                     "actor": actor_config, "sampling_seed": self.base_sampling_seed, "zero_latent": self.zero_latent,
-                    "action_window": self.actor.window, "training_seeds": sorted(seeds)}
+                    "action_window": self.actor.window, "training_seeds": sorted(seeds),
+                    "eval_scene_selection": scene_selection, "eval_scene_seed_file": bank_path,
+                    "eval_allow_training_seed_overlap": allow_training_seed_overlap,
+                    "overlapping_training_seeds": sorted(overlapping_seeds)}
         protocol_path.write_text(json.dumps(protocol, indent=2, ensure_ascii=False))
 
     def observe(self, observation):

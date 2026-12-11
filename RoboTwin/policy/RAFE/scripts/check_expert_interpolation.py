@@ -19,6 +19,7 @@ from maniflow.workspace.train_reinflow_rl_robotwin2_workspace import TrainReinFl
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config-name", default="reinflow_rl_pointcloud_robotwin2_expert_interp")
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--dataset", required=True, type=Path)
     parser.add_argument("--task", default="place_empty_cup")
@@ -30,7 +31,7 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     with hydra.initialize_config_dir(config_dir=str(POLICY_ROOT / "ManiFlow/maniflow/config"), version_base="1.2"):
-        cfg = hydra.compose(config_name="reinflow_rl_pointcloud_robotwin2_expert_interp", overrides=[
+        cfg = hydra.compose(config_name=args.config_name, overrides=[
             f"task_name={args.task}", f"setting={args.setting}", f"task_config={args.setting}",
             f"training.device={args.device}", "rl.actor.actor_old_device=cpu", "logging.mode=disabled",
             f"rl.pretrained_checkpoint_path='{args.checkpoint.resolve()}'",

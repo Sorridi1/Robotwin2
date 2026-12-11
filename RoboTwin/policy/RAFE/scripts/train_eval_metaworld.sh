@@ -20,7 +20,8 @@ eval_env_processes=8  # Number of parallel processes for evaluation in total, ad
 base_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dataset_path=${base_path}/ManiFlow/data
 exp_name=${task_name}-${alg_name}-${addition_info}
-run_dir="${base_path}/ManiFlow/data/outputs/${exp_name}_seed${seed}"
+export RAFE_OUTPUT_ROOT="${RAFE_OUTPUT_ROOT:-/media/Elements1/ljj/ManiFlow/outputs}"
+run_dir="${RAFE_RUN_DIR:-${RAFE_OUTPUT_ROOT}/${exp_name}_seed${seed}}"
 config_name=${alg_name}
 
 

@@ -1,0 +1,212 @@
+# Base configuration for RAFE_ManiSkill (ICML)
+
+paths:
+  data_root: /media/Elements1/ljj/RAFE_ManiSkill
+  demos_dir: ${paths.data_root}/demos
+  outputs_dir: ${paths.data_root}/outputs
+
+seed: 0
+device: cuda
+
+env:
+  task_id: StackCube-v1
+  obs_mode: state
+  control_mode: pd_ee_delta_pose
+  reward_mode: normalized_dense
+  sim_backend: gpu
+  max_episode_steps: 200
+  num_envs: 128
+  eval_num_envs: 64
+  eval_num_episodes: 128
+  eval_seed_base: 100000
+  eval_reconfiguration_freq: 1
+  eval_save_results: true
+  eval_save_videos: true
+  eval_num_videos: 64
+  eval_video_width: 256
+  eval_video_height: 256
+  eval_video_fps: 20
+  train_reconfiguration_freq: 1
+  ignore_terminations: true            # Official ManiSkill 3 dense-RL training setting (prevents early-stop return inversion)
+  clip_actions: true
+
+data:
+  demo_source: motionplanning
+  replay_backend: physx_cpu
+  replay_count: 250
+  max_retry: 5
+  num_workers: 8
+  num_train_demos: 50
+  num_val_demos: 50
+  manifest_path: null
+  preload_to_gpu: true
+  action_norm_mode: limits
+  obs_norm_mode: gaussian
+  obs_norm_min_std: 0.001
+  obs_norm_clip: 10.0
+
+model:
+  horizon: 16
+  n_obs_steps: 2
+  n_action_steps: 8
+  num_inference_steps: 10
+  flow_batch_ratio: 0.75
+  consistency_batch_ratio: 0.25
+  denoise_timesteps: 10
+  sample_t_mode_flow: beta
+  sample_t_mode_consistency: discrete
+  sample_dt_mode_consistency: uniform
+  sample_target_t_mode: relative
+  denoised_clip_value: null
+  final_action_clip_value: null
+
+  obs_encoder:
+    output_dim: 256
+    hidden_dim: 256
+    num_tokens: 1
+    use_layernorm: true
+    use_pc_color: false
+    block_channels: [64, 128, 256]
+
+  backbone:
+    type: ditx
+    n_layer: 6
+    n_head: 4
+    n_emb: 256            # ~10M params (set n_emb=384, n_head=6 for ~22M)
+    mlp_ratio: 4.0
+    diffusion_timestep_embed_dim: 256
+    diffusion_target_t_embed_dim: 256
+    p_drop_attn: 0.1
+    qkv_bias: false
+    qk_norm: false
+    pre_norm_modality: true
+    time_scale: 1.0
+
+bc:
+  num_steps: 12000
+  batch_size: 256
+  lr: 3.0e-4
+  min_lr: 1.0e-5
+  weight_decay: 1.0e-2
+  betas: [0.9, 0.95]
+  warmup_steps: 500
+  grad_clip_norm: 1.0
+  ema_decay_max: 0.999
+  ema_inv_gamma: 1.0
+  ema_power: 0.75
+  log_interval: 200
+  val_interval: 1000
+  eval_interval: 2000
+  save_interval: 4000
+  use_ema_for_eval: true
+  run_name: null
+
+rl:
+  method: rafe                         # fixed | reinflow | fpopp | fixed_fpopp | rafe | rafe_fpopp
+  pretrained_checkpoint: null
+  run_name: null
+  num_iterations: 100
+  rollout_steps: 25                    # Fix 4: 128 envs x 25 chunks = 3200 chunks = exact 128 full episodes/iter
+  eval_interval: 10
+  eval_at_start: true
+  reconfig_reset_interval: 5           # Audit Fix 3 + P2-1: periodic full reconfiguration reset
+  inference_steps: null                # null inherits checkpoint num_inference_steps (K=10)
+  freeze_obs_encoder: true
+  denoised_clip_value: 3.0             # Audit Fix 4: unified intermediate flow-state clamp
+  final_action_clip_value: 1.0         # Audit Fix 4: unified final normalized action clamp
+  randn_clip_value: 3.0
+
+  actor_lr: 5.0e-6                     # Scheme B (ManiSkill dim-adapted, calibrated on fixed baseline)
+  actor_lr_schedule: cosine            # Fix 3: constant | cosine decay from actor_lr -> actor_min_lr
+  actor_min_lr: 1.0e-6
+  actor_weight_decay: 0.0
+  actor_eps: 1.0e-5
+  critic_lr: 5.0e-4                    # P0-1: fast, non-overfitting critic convergence
+  critic_weight_decay: 1.0e-4
+  bc_anchor_coeff: 0.02                # Unified 1-step velocity-field BC anchor across all methods
+  actor_fm_coeff: 0.0                  # Optional FM auxiliary loss (e.g. ReinFlow + FM Loss)
+
+  critic:
+    hidden_dims: [256, 256]
+    activation: mish
+    use_layernorm: true
+
+  ppo:
+    gamma: 0.90                        # Chunk-consistent discount (25 chunks/ep -> 0.90^25=0.072, prevents bootstrap drift)
+    gae_lambda: 0.95
+    update_epochs: 2                   # Fix 4: 40 grad steps/iter at 3200/160
+    critic_warmup_epochs: 6            # P0-1: extra critic-only epochs during warmup iterations
+    minibatch_size: 160                # Fix 4: 3200 / 160 = 20 minibatches/epoch
+    clip_coef: 0.02                    # Scheme B: ManiSkill dim-adapted trust region
+    clip_vloss_coef: null              # P0-1: disabled to avoid locking critic on unnormalized returns
+    vf_coef: 1.0
+    ent_coef: 0.0
+    max_grad_norm: 1.0
+    norm_adv: true
+    target_kl: 0.003                   # Scheme B: KL early-stop aligned with clip_coef=0.02
+    critic_warmup_iterations: 3        # P0-1: warm up critic to explained_var > 0.7 before actor updates
+    reward_scale_running: false
+    reward_scale_const: 0.1            # P0-1: keeps discounted returns O(1-8) across tasks
+    normalize_denoising_horizon: true
+    normalize_act_space_dimension: true
+    account_for_initial_stochasticity: false
+    mask_unexecuted_tail: true         # Fix 1: restrict stochastic noise & logprob to executed [0:Ta] window
+
+  noise:
+    base_sigma_schedule: linear        # Fix 2: gentle envelope (2.08x span, 4.3x var ratio, no step-9 hijack)
+    base_sigma_max: 0.025
+    base_sigma_min: 0.012
+    base_sigma_const: 0.02
+    sigma_min: 0.006
+    sigma_max: 0.06
+    min_sampling_denoising_std: 0.006
+    learn_explore_noise_from: 0
+    clean_final_step: false            # Optional: zero-noise deterministic final ODE projection (k=K-1)
+    backbone: tcn                      # tcn | mlp
+    output_mode: full
+    time_dim: 16
+    time_scale: 1000.0                 # Audit Fix 2: explicit 1000.0 (decoupled from backbone)
+    model_dim: 128
+    action_embed_dim: 64
+    hidden_dims: [128, 128]
+    activation: mish
+    tcn_kernel_size: 3
+    tcn_num_layers: 2
+    residual_scale: 1.0
+    zero_init_output: true
+    use_horizon_pos_emb: true
+    action_conditioned_noise: true
+
+  rafe:
+    loss_mode: stage_norm              # stage_norm (v3 default) | raw_nll (ablation)
+    refresh_mode: alternating          # alternating (default) | one_shot (ablation)
+    alpha: 0.25
+    ema_decay: 0.90
+    ratio_sq_max: 9.0
+    renorm_clamped_ratio: true
+    sigma_floor: 0.008
+    initial_warmup_steps: 64
+    update_interval: 1
+    gradient_steps: 16
+    batch_size: 32
+    noise_lr: 3.0e-4
+    weight_decay: 1.0e-2
+    max_grad_norm: 1.0
+    sample_all_steps: true
+
+  fpopp:
+    huber_delta: 0.5
+    mc_samples: 8
+    mc_batch_size: 4
+    clip_coef: 0.01
+    old_loss_cap: 4.0
+    logratio_cap: 5.0
+    average_chunk: false
+    rollout_zero_latent: false
+
+wandb:
+  enabled: false
+  project: rafe_maniskill
+  entity: null
+  mode: offline
+  tags: []

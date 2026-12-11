@@ -1,5 +1,6 @@
 from typing import Dict, Optional, Tuple
 from collections.abc import Mapping
+import math
 import torch
 import torch.nn.functional as F
 from einops import reduce
@@ -47,8 +48,18 @@ class ManiFlowTransformerPointcloudPolicy(BasePolicy):
             sample_t_mode_consistency="discrete",
             sample_dt_mode_consistency="uniform", 
             sample_target_t_mode="relative", # relative, absolute
+            denoised_clip_value: Optional[float] = None,
+            final_action_clip_value: Optional[float] = None,
             **kwargs):
         super().__init__()
+        # Plain SFT policies retain their native, unclipped ODE. RL exports
+        # explicitly carry the bounds used by the PPO sampler.
+        for name, bound in (("denoised_clip_value", denoised_clip_value),
+                            ("final_action_clip_value", final_action_clip_value)):
+            if bound is not None and (not math.isfinite(bound) or bound <= 0):
+                raise ValueError(f"{name} must be finite and positive, or None")
+        self.denoised_clip_value = denoised_clip_value
+        self.final_action_clip_value = final_action_clip_value
         # Older RAFE exports recorded a disabled option; it creates no module.
         legacy_action_plan = kwargs.pop("action_plan", None)
         if legacy_action_plan is not None and (
@@ -471,6 +482,10 @@ class ManiFlowTransformerPointcloudPolicy(BasePolicy):
                 target_t = dt
             pred = self.model(x, ti, target_t=target_t, **model_kwargs)
             x = x.detach().clone() + pred * dt
+            if self.denoised_clip_value is not None:
+                x = x.clamp(-self.denoised_clip_value, self.denoised_clip_value)
+            if i == N - 1 and self.final_action_clip_value is not None:
+                x = x.clamp(-self.final_action_clip_value, self.final_action_clip_value)
             traj.append(x.detach().clone())
 
         return traj

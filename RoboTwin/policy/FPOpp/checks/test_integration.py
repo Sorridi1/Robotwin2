@@ -135,6 +135,38 @@ def test_cli_dry_run_and_resume_guard(tmp_path):
         parse_config(["--checkpoint", str(base), "fpo.typo=3"])
 
 
+@pytest.mark.parametrize("allow_overlap", [None, False, True])
+def test_shared_comparison_cohort_with_training_seed_overlap(tmp_path, allow_overlap):
+    from deploy_policy import get_model
+    base = tmp_path / "bc.ckpt"
+    atomic_save(tiny_checkpoint(plan=False), base)
+    work = Workspace(configuration(tmp_path, base))
+    work.training_seeds = {100000, 100001}
+    checkpoint = work.save()
+    bank = tmp_path / "shared_expert_seeds.json"
+    bank.write_text(json.dumps({"cohorts": {"place_empty_cup/demo_messy_ur5/expert": {
+        "scenes": [{"seed": 100000}, {"seed": 100002}]}}}))
+    output = tmp_path / "comparison"
+    args = {"checkpoint_path": str(checkpoint), "device": "cpu", "eval_output_dir": str(output),
+            "task_name": "place_empty_cup", "task_config": "demo_messy_ur5",
+            "eval_scene_selection": "expert", "eval_scene_seed_file": str(bank), "eval_num_episodes": 2}
+    if allow_overlap is not None:
+        args["eval_allow_training_seed_overlap"] = allow_overlap
+    if not allow_overlap:
+        with pytest.raises(ValueError, match="overlaps actual training seeds"):
+            get_model(args)
+        assert not output.exists()
+    else:
+        model = get_model(args)
+        protocol = json.loads((output / "eval_results/epoch_0/_fpopp_protocol.json").read_text())
+        assert model.epoch == 0 and protocol["eval_scene_selection"] == "expert"
+        assert protocol["eval_scene_seed_file"] == str(bank)
+        assert protocol["eval_allow_training_seed_overlap"] is True
+        assert protocol["overlapping_training_seeds"] == [100000]
+        assert bank.read_text() == json.dumps({"cohorts": {"place_empty_cup/demo_messy_ur5/expert": {
+            "scenes": [{"seed": 100000}, {"seed": 100002}]}}})
+
+
 def test_mc_microbatch_matches_full_objective_gradient():
     policy, _, _ = load_policy(tiny_checkpoint())
     actor = FPOActor(policy, seed=4)

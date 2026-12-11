@@ -44,7 +44,26 @@ def source_fingerprint(task_name=None):
         path = ROBOTWIN_ROOT / "envs" / f"{task_name}.py"
         if path.is_file():
             paths.append(path)
+    if task_name == "beat_block_hammer":
+        paths.append(
+            ROBOTWIN_ROOT / "policy/RAFE/ManiFlow/maniflow/env/robotwin/beat_block_hammer_reward.py"
+        )
+    elif task_name == "lift_pot":
+        directory = ROBOTWIN_ROOT / "policy/RAFE/ManiFlow/maniflow/env/robotwin"
+        paths.extend([directory / "robotwin_rl_env.py", directory / "lift_pot_reward.py"])
     return {str(path.relative_to(ROBOTWIN_ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+
+
+def load_training_scene_pool(cfg):
+    count = cfg.rollout.get("training_scene_count")
+    if count is None:
+        return None
+    from script.eval_seed_bank import SharedTrainingSeedBank
+    bank = SharedTrainingSeedBank(cfg.rollout.training_scene_bank, cfg.task_name, cfg.task_config)
+    pool = bank.load_pool()
+    if pool is None or len(pool["seeds"]) < count:
+        raise ValueError(f"Need {count} expert training scenes in {bank.path}#training_cohorts/{bank.key}")
+    return {"seeds": pool["seeds"][:count], "scene_fingerprint": pool["scene_fingerprint"]}
 
 
 class Workspace:
@@ -61,6 +80,7 @@ class Workspace:
         self.best_score = -math.inf
         self.next_seeds = None
         self.training_seeds = set()
+        self.training_scene_pool = load_training_scene_pool(cfg)
         self.policy_cfg = None
         self.initial_checkpoint = None
         resume = load_payload(cfg.resume) if cfg.resume else None
@@ -121,11 +141,23 @@ class Workspace:
         count = int(self.cfg.rollout.n_envs)
         start = self.cfg.rollout.start_seed
         start = int(start) if start is not None else 100000 * (int(self.cfg.seed)+1)
+        pool = self.training_scene_pool
+        if pool is not None:
+            ordered = np.random.default_rng(int(self.cfg.seed)).permutation(pool["seeds"]).tolist()
         configs = []
         for index in range(count):
             config = OmegaConf.to_container(self.cfg.env, resolve=True)
             config.update(seed=int(self.cfg.seed)+index, start_seed=(self.next_seeds[index] if self.next_seeds
                           else start + index * int(self.cfg.rollout.env_seed_stride)))
+            if pool is not None:
+                config.update(
+                    start_seed=self.next_seeds[index] if self.next_seeds is not None else 0,
+                    training_scene_seeds=ordered[index::count],
+                    training_scene_fingerprint=pool["scene_fingerprint"],
+                    expert_seed_cache_mode="off",
+                )
+                # The published environment fingerprint was built with Hydra.
+                config["scene_validation"] = OmegaConf.create(config["scene_validation"])
             configs.append(config)
         if self.cfg.rollout.backend == "serial":
             return SerialEnvPool(configs)
@@ -273,6 +305,8 @@ class Workspace:
                        "training_seeds": sorted(self.training_seeds),
                        "reward_scaler": copy.deepcopy(self.reward_scaler.__dict__) if self.reward_scaler else None,
                        "best_score": self.best_score}
+            if self.training_scene_pool is not None:
+                trainer["training_scene_pool"] = self.training_scene_pool
         payload = {"format": FORMAT, "cfg": OmegaConf.to_container(self.cfg, resolve=True),
                    "policy_cfg": OmegaConf.to_container(self.policy_cfg, resolve=True) if self.policy_cfg is not None else None,
                    "state_dicts": {"model": cpu_copy(self.actor.policy.state_dict())}, "trainer": trainer,
@@ -291,6 +325,8 @@ class Workspace:
             current = OmegaConf.to_container(self.cfg, resolve=True)[key]
             if current != payload["cfg"][key]:
                 raise ValueError(f"Cannot change {key} on resume; start a new fine-tuning run instead")
+        if state.get("training_scene_pool") != self.training_scene_pool:
+            raise ValueError("Training scene pool changed on resume")
         self.critic.load_state_dict(state["critic"], strict=True)
         self.actor_optimizer.load_state_dict(state["actor_optimizer"])
         self.critic_optimizer.load_state_dict(state["critic_optimizer"])

@@ -115,6 +115,8 @@ rl:
   eval:
     enabled: true
     interval: 20
+    quick_interval: 0
+    quick_num_episodes: 10
     run_final: true
     best_ckpt_tag: best
     candidate_ckpt_tag: eval_candidate
@@ -125,12 +127,13 @@ rl:
     ckpt_setting: ${task_config}
     seed: 0
     addition_info: null
-    scene_selection: rl  # expert / rl / expert_fail / baseline_fail
+    scene_selection: expert  # expert / rl / expert_fail / baseline_fail
     num_episodes: 100
     max_seed_tries: 10000
-    scene_seed_file: /media/Elements1/ljj/ManiFlow/outputs/eval_scene_seeds.json
-    scene_validation_config: null  # optional explicit rules; normally read frozen rules from the common bank
-    scene_manifest: null           # optional legacy explicit replay; normally leave null
+    # Reuse the existing mounted RL seed bank and its stored validation rules.
+    scene_seed_file: ${oc.env:RAFE_OUTPUT_ROOT,/media/Elements1/ljj/ManiFlow/outputs}/eval_scene_seeds.json
+    scene_validation_config: null  # null reads the rules stored in the selected seed bank
+    scene_manifest: null           # optional explicit replay; null directly uses scene_seed_file
     scene_cache_mode: readwrite    # off / readwrite / readonly
     baseline_checkpoint: /media/Elements1/ljj/ManiFlow/outputs/place_empty_cup-maniflow_pointcloud_policy_robotwin2-0428_seed0/checkpoints/epoch=0500-val_loss=0.373935.ckpt
 
@@ -209,9 +212,9 @@ rl:
     min_logprob_denoising_std: 0.01  # std lower bound for fixed / reinflow_xt
     max_logprob_denoising_std: 0.04
     randn_clip_value: 2.0
-    denoised_clip_value: 1.5
+    denoised_clip_value: 3      #1.5~3
     final_action_clip_value: 1.0
-    clip_ploss_coef: 0.005      #0.02~0.005
+    clip_ploss_coef: 0.01      #0.02~0.005~0.01
     clip_vloss_coef: null
     logprob_min: -5.0
     logprob_max: 5.0
@@ -274,14 +277,17 @@ rl:
     worker_timeout_sec: 1800
     n_envs: 4
     n_steps: 64
+    start_seed: null  # null preserves 100000 * (1 + training.seed).
     env_seed_stride: 1000
+    training_scene_count: null
+    training_scene_bank: ${rl.eval.scene_seed_file}
     reset_each_iteration: true
     buffer_device: cpu
 
   ppo:
     num_iterations: 100
-    batch_size: 4
-    grad_accum_steps: 4
+    batch_size: 8
+    grad_accum_steps: 2
     update_epochs: 2
     critic_warmup_iterations: 4
     actor_lr: 3.0e-6
@@ -317,9 +323,9 @@ hydra:
   job:
     override_dirname: ${name}
   run:
-    dir: /media/Elements1/ljj/ManiFlow/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    dir: ${oc.env:RAFE_OUTPUT_ROOT,/media/Elements1/ljj/ManiFlow/outputs}/${exp_name}_seed${training.seed}
   sweep:
-    dir: /media/Elements1/ljj/ManiFlow/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    dir: ${oc.env:RAFE_OUTPUT_ROOT,/media/Elements1/ljj/ManiFlow/outputs}/${exp_name}_seed${training.seed}
     subdir: ${hydra.job.num}
 
 checkpoint_num: 500

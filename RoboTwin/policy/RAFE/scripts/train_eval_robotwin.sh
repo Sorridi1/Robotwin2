@@ -45,7 +45,8 @@ base_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 task_zarr_name=${processed_task_name}
 zarr_path="${base_path}/ManiFlow/data/${task_zarr_name}.zarr"
 exp_name=${processed_task_name}-${alg_name}-${addition_info}
-run_dir="${base_path}/ManiFlow/data/outputs/${exp_name}_seed${seed}"
+export RAFE_OUTPUT_ROOT="${RAFE_OUTPUT_ROOT:-/media/Elements1/ljj/ManiFlow/outputs}"
+run_dir="${RAFE_RUN_DIR:-${RAFE_OUTPUT_ROOT}/${exp_name}_seed${seed}}"
 config_name=${alg_name}
 
 

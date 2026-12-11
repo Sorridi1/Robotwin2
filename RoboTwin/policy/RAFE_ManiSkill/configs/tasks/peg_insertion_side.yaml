@@ -1,0 +1,29 @@
+env:
+  task_id: PegInsertionSide-v1
+  obs_mode: state
+  control_mode: pd_joint_delta_pos
+  reward_mode: normalized_dense
+  max_episode_steps: 100
+  eval_num_envs: 128
+
+data:
+  demo_source: rl
+  replay_backend: physx_cpu
+  replay_count: 600
+  num_train_demos: 500
+  num_val_demos: 50
+
+model:
+  horizon: 8
+  n_obs_steps: 2
+  n_action_steps: 4
+
+bc:
+  num_steps: 12000
+  eval_interval: 3000
+  save_interval: 3000
+
+rl:
+  pretrained_checkpoint: /media/Elements1/ljj/RAFE_ManiSkill/outputs/bc/bc_PegInsertionSide-v1_rl_joint_delta_n500_fp32_seed0/checkpoints/best.ckpt
+  rollout_steps: 25
+  reconfig_reset_interval: 5

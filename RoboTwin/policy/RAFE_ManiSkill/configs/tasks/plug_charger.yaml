@@ -1,0 +1,13 @@
+env:
+  task_id: PlugCharger-v1
+  obs_mode: state
+  control_mode: pd_ee_delta_pose
+  reward_mode: sparse
+  max_episode_steps: 250
+
+data:
+  demo_source: motionplanning
+  replay_backend: physx_cpu
+  replay_count: 250
+  num_train_demos: 100
+  num_val_demos: 50

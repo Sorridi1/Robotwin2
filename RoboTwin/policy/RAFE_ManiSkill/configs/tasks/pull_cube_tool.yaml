@@ -1,0 +1,31 @@
+env:
+  task_id: PullCubeTool-v1
+  obs_mode: state
+  control_mode: pd_joint_pos
+  reward_mode: normalized_dense
+  max_episode_steps: 300
+  eval_num_envs: 128
+
+data:
+  demo_source: motionplanning
+  replay_backend: physx_cuda
+  replay_count: 250
+  num_train_demos: 30
+  num_val_demos: 50
+
+model:
+  horizon: 16
+  n_obs_steps: 2
+  n_action_steps: 12
+  denoised_clip_value: 3.0
+  final_action_clip_value: 1.0
+
+bc:
+  num_steps: 10000
+  eval_interval: 2500
+  save_interval: 2500
+
+rl:
+  pretrained_checkpoint: /media/Elements1/ljj/RAFE_ManiSkill/outputs/bc/bc_PullCubeTool-v1_joint_pos_gpuobs_n30_fp32_seed0/checkpoints/best.ckpt
+  rollout_steps: 25
+  reconfig_reset_interval: 5
